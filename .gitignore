@@ -1,0 +1,31 @@
+# Build do Cargo
+/target/
+
+# Símbolos de debug do MSVC
+*.pdb
+
+# Backups gerados pelo rustfmt
+**/*.rs.bk
+
+# Editores / IDEs
+.vscode/
+.idea/
+*.iml
+*.swp
+*~
+
+# Lixo do Windows
+Thumbs.db
+desktop.ini
+
+# Logs e dumps de crash
+*.log
+*.dmp
+
+# Configs e layouts pessoais (futuro: temas e layouts que você quiser manter só local)
+/config.local.*
+/layouts.local/
+
+# NOTA: Cargo.lock NÃO é ignorado de propósito.
+# Este projeto é um binário, e commitar o lock garante builds reproduzíveis
+# com as mesmas versões de crates (importante aqui: wgpu e winit mudam de API).
