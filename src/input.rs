@@ -139,7 +139,7 @@ pub fn spawn(proxy: EventLoopProxy<InputEvent>) {
             PROXY.with(|p| *p.borrow_mut() = Some(proxy));
 
             let hinst = GetModuleHandleW(null());
-            let class = wide("NohBoardRsRawInput");
+            let class = wide("KbViewRawInput");
 
             let mut wc: WNDCLASSW = zeroed();
             wc.lpfnWndProc = Some(wndproc);

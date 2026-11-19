@@ -224,14 +224,24 @@ impl Overlay {
         let mut font_system = FontSystem::new(); // carrega as fontes do sistema
         let mut family = None;
         if let Some(path) = font_path {
+            // Guarda os ids existentes para descobrir QUAL face é a do arquivo carregado
+            let before: Vec<_> = font_system.db().faces().into_iter().map(|f| f.id).collect();
             match font_system.db_mut().load_font_file(path) {
                 Ok(()) => {
-                    family = font_system
+                    let new_families: Vec<String> = font_system
                         .db()
                         .faces()
-                        .last()
-                        .and_then(|f| f.families.first().map(|(name, _)| name.clone()));
-                    println!("[fonte] carregada: {:?}", family);
+                        .into_iter()
+                        .filter(|f| !before.contains(&f.id))
+                        .filter_map(|f| f.families.first().map(|(name, _)| name.clone()))
+                        .collect();
+                    if new_families.is_empty() {
+                        eprintln!("[fonte] '{path}' carregou mas não trouxe nenhuma face válida (arquivo inválido?). Usando fonte padrão.");
+                    } else {
+                        println!("[fonte] faces novas no arquivo: {:?}", new_families);
+                        family = new_families.into_iter().next();
+                        println!("[fonte] usando família: {:?}", family);
+                    }
                 }
                 Err(e) => eprintln!("[fonte] falha ao carregar '{path}': {e} (usando fonte padrão)"),
             }

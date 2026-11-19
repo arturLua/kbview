@@ -38,7 +38,7 @@ fn main() {
         .expect("falha ao criar event loop");
 
     let window = WindowBuilder::new()
-        .with_title("NohBoard-rs")
+        .with_title("kbview")
         .with_decorations(false)
         .with_resizable(false)
         .with_inner_size(PhysicalSize::new(W, H))
@@ -96,7 +96,7 @@ fn main() {
     let mut pending: Option<Instant> = None; // instante do 1º evento ainda não desenhado
     let mut next_top = Instant::now() + Duration::from_secs(1);
 
-    println!("NohBoard-rs rodando. Sair: Ctrl esquerdo + Shift esquerdo + F12 (ou Ctrl+C no console).");
+    println!("kbview rodando. Sair: Ctrl esquerdo + Shift esquerdo + F12 (ou Ctrl+C no console).");
 
     event_loop
         .run(move |event, elwt| {
