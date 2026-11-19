@@ -1,0 +1,79 @@
+#![allow(dead_code)]
+//! Tema compartilhado entre o overlay (kbview) e o painel (kbview-config).
+//! Arquivo: theme.json ao lado dos executáveis. Cores = [R, G, B, A] de 0.0 a 1.0.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Theme {
+    // Fonte
+    pub font_family: Option<String>, // None = padrão do sistema
+    pub font_file: Option<String>,   // se preenchido, tem prioridade sobre a família
+    pub font_weight: u16,            // 100..900 (400 = normal, 700 = negrito)
+    pub font_size: f32,
+
+    // Cores
+    pub background: [f32; 4],
+    pub key_up: [f32; 4],
+    pub key_down: [f32; 4],
+    pub text_up: [f32; 4],
+    pub text_down: [f32; 4],
+
+    // Aparência
+    pub corner_radius: f32,
+    pub fade_ms: f32,
+
+    // Posição do overlay (pixels físicos, canto superior esquerdo)
+    pub pos_x: i32,
+    pub pos_y: i32,
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Self {
+            font_family: None,
+            font_file: None,
+            font_weight: 400,
+            font_size: 16.0,
+            background: [0.0, 0.0, 0.0, 0.0],
+            key_up: [0.12, 0.12, 0.14, 0.70],
+            key_down: [0.00, 0.67, 1.00, 0.95],
+            text_up: [0.80, 0.80, 0.85, 1.00],
+            text_down: [1.00, 1.00, 1.00, 1.00],
+            corner_radius: 8.0,
+            fade_ms: 80.0,
+            pos_x: 100,
+            pos_y: 100,
+        }
+    }
+}
+
+impl Theme {
+    pub fn path() -> PathBuf {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("theme.json")))
+            .unwrap_or_else(|| PathBuf::from("theme.json"))
+    }
+
+    pub fn load_from(path: &Path) -> Result<Theme, String> {
+        let s = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        serde_json::from_str(&s).map_err(|e| e.to_string())
+    }
+
+    pub fn load() -> Result<Theme, String> {
+        Self::load_from(&Self::path())
+    }
+
+    /// Escrita atômica (arquivo temporário + rename): o overlay nunca lê um JSON pela metade.
+    pub fn save(&self) -> Result<(), String> {
+        let path = Self::path();
+        let tmp = path.with_extension("json.tmp");
+        let s = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(&tmp, s).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    }
+}

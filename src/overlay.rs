@@ -1,8 +1,7 @@
 //! Renderização wgpu OFFSCREEN + entrega ao Windows via UpdateLayeredWindow.
 //!
-//! Por quê: transparência por pixel em swapchain wgpu/DX12 é pouco confiável.
-//! Aqui a GPU desenha numa textura BGRA premultiplicada, copiamos (~1 MB) para
-//! um DIB e o DWM compõe com alpha por pixel. Funciona em qualquer GPU/driver.
+//! A GPU desenha numa textura BGRA premultiplicada, copiamos (~1 MB) para um DIB e o
+//! DWM compõe com alpha por pixel. Funciona em qualquer GPU/driver.
 
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
@@ -25,6 +24,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
+use crate::theme::Theme;
+
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 const MAX_QUADS: u64 = 256;
 const ULW_ALPHA: u32 = 2;
@@ -39,6 +40,14 @@ pub struct Quad {
 
 const ATTRS: [wgpu::VertexAttribute; 3] =
     wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32];
+
+/// Texto já modelado (shaped) e posicionado; só a cor muda a cada frame.
+struct Label {
+    buffer: Buffer,
+    left: f32,
+    top: f32,
+    bounds: [i32; 4],
+}
 
 pub struct Overlay {
     device: wgpu::Device,
@@ -63,19 +72,14 @@ pub struct Overlay {
     text_renderer: TextRenderer,
     family: Option<String>,
     face_pos: Option<usize>,
+    font_size: f32,
+    loaded_font: Option<(String, String)>, // (caminho do arquivo, família)
+    label_items: Vec<(String, [f32; 4])>,
     labels: Vec<Label>,
 }
 
-/// Texto já modelado (shaped) e posicionado; só a cor muda a cada frame.
-struct Label {
-    buffer: Buffer,
-    left: f32,
-    top: f32,
-    bounds: [i32; 4],
-}
-
 impl Overlay {
-    pub fn new(hwnd: isize, w: u32, h: u32, font_path: Option<&str>) -> Self {
+    pub fn new(hwnd: isize, w: u32, h: u32) -> Self {
         // ---- Estilos da janela: layered + click-through + sem foco + fora do Alt-Tab ----
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
@@ -222,46 +226,7 @@ impl Overlay {
         };
 
         // ---- Texto (glyphon) ----
-        let mut font_system = FontSystem::new(); // carrega as fontes do sistema
-        let mut family = None;
-        let mut face_pos: Option<usize> = None;
-        if let Some(path) = font_path {
-            // Guarda os ids existentes para descobrir QUAL face é a do arquivo carregado
-            let before: Vec<_> = font_system.db().faces().into_iter().map(|f| f.id).collect();
-            match font_system.db_mut().load_font_file(path) {
-                Ok(()) => {
-                    let new_faces: Vec<(usize, String, String)> = font_system
-                        .db()
-                        .faces()
-                        .into_iter()
-                        .enumerate()
-                        .filter(|(_, f)| !before.contains(&f.id))
-                        .filter_map(|(i, f)| {
-                            f.families.first().map(|(name, _)| {
-                                (
-                                    i,
-                                    name.clone(),
-                                    format!("peso={:?} largura={:?} estilo={:?}", f.weight, f.stretch, f.style),
-                                )
-                            })
-                        })
-                        .collect();
-                    let new_families: Vec<String> = new_faces.iter().map(|x| x.1.clone()).collect();
-                    if let Some((i, _, props)) = new_faces.first() {
-                        face_pos = Some(*i);
-                        println!("[fonte] propriedades: {props}");
-                    }
-                    if new_families.is_empty() {
-                        eprintln!("[fonte] '{path}' carregou mas não trouxe nenhuma face válida (arquivo inválido?). Usando fonte padrão.");
-                    } else {
-                        println!("[fonte] faces novas no arquivo: {:?}", new_families);
-                        family = new_families.into_iter().next();
-                        println!("[fonte] usando família: {:?}", family);
-                    }
-                }
-                Err(e) => eprintln!("[fonte] falha ao carregar '{path}': {e} (usando fonte padrão)"),
-            }
-        }
+        let font_system = FontSystem::new(); // carrega as fontes instaladas no sistema
         let swash = SwashCache::new();
         let mut atlas = TextAtlas::new(&device, &queue, FORMAT);
         let text_renderer =
@@ -270,28 +235,99 @@ impl Overlay {
         Self {
             device, queue, pipeline, bind_group, quad_buf, target, target_view, readback,
             w, h, padded_row, hwnd, screen_dc, mem_dc, bits,
-            font_system, swash, atlas, text_renderer, family, face_pos, labels: Vec::new(),
+            font_system, swash, atlas, text_renderer,
+            family: None,
+            face_pos: None,
+            font_size: 16.0,
+            loaded_font: None,
+            label_items: Vec::new(),
+            labels: Vec::new(),
         }
+    }
+
+    /// Posição (índice) da face da família `family` cujo peso é o mais próximo de `want`.
+    /// Preferimos estilo Normal. Guardamos o índice para depois ler peso/largura/estilo exatos.
+    fn pick_face_pos(&self, family: &str, want: u16) -> Option<usize> {
+        self.font_system
+            .db()
+            .faces()
+            .into_iter()
+            .enumerate()
+            .filter(|(_, f)| f.families.iter().any(|(n, _)| n == family))
+            .min_by_key(|(_, f)| {
+                (
+                    format!("{:?}", f.style) != "Normal",
+                    (f.weight.0 as i32 - want as i32).abs(),
+                )
+            })
+            .map(|(i, _)| i)
+    }
+
+    /// Aplica fonte/peso/tamanho do tema e refaz os textos. Pode ser chamado em runtime.
+    pub fn apply_font(&mut self, t: &Theme) {
+        let mut family: Option<String> = t.font_family.clone();
+
+        // Arquivo .ttf/.otf opcional: tem prioridade sobre a família escolhida
+        if let Some(path) = t.font_file.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            match &self.loaded_font {
+                Some((p, fam)) if p == path => family = Some(fam.clone()),
+                _ => {
+                    let before: Vec<_> =
+                        self.font_system.db().faces().into_iter().map(|f| f.id).collect();
+                    match self.font_system.db_mut().load_font_file(path) {
+                        Ok(()) => {
+                            let new_family = self
+                                .font_system
+                                .db()
+                                .faces()
+                                .into_iter()
+                                .filter(|f| !before.contains(&f.id))
+                                .find_map(|f| f.families.first().map(|(n, _)| n.clone()));
+                            if let Some(fam) = new_family {
+                                self.loaded_font = Some((path.to_string(), fam.clone()));
+                                family = Some(fam);
+                            }
+                        }
+                        Err(e) => eprintln!("[fonte] falha ao carregar '{path}': {e}"),
+                    }
+                }
+            }
+        }
+
+        self.face_pos = family.as_deref().and_then(|f| self.pick_face_pos(f, t.font_weight));
+        self.family = family;
+        self.font_size = t.font_size.clamp(6.0, 120.0);
+        self.rebuild_labels();
     }
 
     /// Define os textos (um por tecla, na mesma ordem das cores passadas em `render`).
     /// `rect` = [x, y, w, h] em pixels. O texto é centralizado e encolhe se não couber.
     pub fn set_labels(&mut self, items: &[(&str, [f32; 4])]) {
+        self.label_items = items.iter().map(|(t, r)| (t.to_string(), *r)).collect();
+        self.rebuild_labels();
+    }
+
+    fn rebuild_labels(&mut self) {
         self.labels.clear();
-        for (text, r) in items {
-            let mut size = 16.0f32;
+        let items = std::mem::take(&mut self.label_items);
+        let base = self.font_size;
+
+        // O cosmic-text só usa uma face se peso/largura/estilo baterem EXATAMENTE com o pedido;
+        // então pedimos os mesmos valores da face escolhida (ex.: Medium/Condensed).
+        let props = self.face_pos.and_then(|p| {
+            self.font_system
+                .db()
+                .faces()
+                .into_iter()
+                .nth(p)
+                .map(|f| (f.weight, f.stretch, f.style))
+        });
+
+        for (text, r) in &items {
+            let mut size = base;
             let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, size * 1.25));
-            buffer.set_size(&mut self.font_system, 400.0, 100.0);
-            // O cosmic-text só usa uma face se peso/largura/estilo baterem EXATAMENTE com o
-            // pedido; então pedimos os mesmos valores da fonte carregada (ex.: Medium/Condensed).
-            let props = self.face_pos.and_then(|p| {
-                self.font_system
-                    .db()
-                    .faces()
-                    .into_iter()
-                    .nth(p)
-                    .map(|f| (f.weight, f.stretch, f.style))
-            });
+            buffer.set_size(&mut self.font_system, 600.0, 200.0);
+
             let mut attrs = match &self.family {
                 Some(f) => Attrs::new().family(Family::Name(f)),
                 None => Attrs::new().family(Family::SansSerif),
@@ -319,6 +355,7 @@ impl Overlay {
                 bounds: [r[0] as i32, r[1] as i32, (r[0] + r[2]) as i32, (r[1] + r[3]) as i32],
             });
         }
+        self.label_items = items;
     }
 
     /// Reafirma TOPMOST (jogos borderless às vezes "roubam" o topo da pilha Z).

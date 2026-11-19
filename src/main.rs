@@ -1,8 +1,10 @@
 mod input;
 mod layout;
 mod overlay;
+mod theme;
 
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime};
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -13,15 +15,10 @@ use winit::window::{WindowBuilder, WindowLevel};
 use input::InputEvent;
 use layout::{GAP, MARGIN, PITCH};
 use overlay::{Overlay, Quad};
+use theme::Theme;
 
 const W: u32 = 1100;
 const H: u32 = 320;
-
-const COLOR_UP: [f32; 4] = [0.12, 0.12, 0.14, 0.70];
-const COLOR_DOWN: [f32; 4] = [0.00, 0.67, 1.00, 0.95];
-const TEXT_UP: [f32; 4] = [0.80, 0.80, 0.85, 1.00];
-const TEXT_DOWN: [f32; 4] = [1.00, 1.00, 1.00, 1.00];
-const FADE_SECS: f32 = 0.08;
 
 fn lerp4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
     [
@@ -32,7 +29,26 @@ fn lerp4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
     ]
 }
 
+fn mtime(p: &Path) -> Option<SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+fn font_changed(a: &Theme, b: &Theme) -> bool {
+    a.font_family != b.font_family
+        || a.font_file != b.font_file
+        || a.font_weight != b.font_weight
+        || a.font_size != b.font_size
+}
+
 fn main() {
+    // Logs no console só com --verbose: println! pode BLOQUEAR (QuickEdit/seleção no
+    // console pausa a saída) e congelaria o loop principal.
+    let verbose = std::env::args().any(|a| a == "--verbose");
+
+    let theme_path = Theme::path();
+    let mut theme = Theme::load_from(&theme_path).unwrap_or_default();
+    let mut theme_mtime = mtime(&theme_path);
+
     let event_loop = EventLoopBuilder::<InputEvent>::with_user_event()
         .build()
         .expect("falha ao criar event loop");
@@ -42,7 +58,7 @@ fn main() {
         .with_decorations(false)
         .with_resizable(false)
         .with_inner_size(PhysicalSize::new(W, H))
-        .with_position(PhysicalPosition::new(100, 100))
+        .with_position(PhysicalPosition::new(theme.pos_x, theme.pos_y))
         .with_window_level(WindowLevel::AlwaysOnTop)
         .build(&event_loop)
         .expect("falha ao criar janela");
@@ -53,22 +69,11 @@ fn main() {
         _ => unreachable!("somente Windows"),
     };
 
-    // Logs no console só com --verbose: println! pode BLOQUEAR (QuickEdit/seleção
-    // no console pausa a saída) e congelaria o loop principal.
-    let verbose = std::env::args().any(|a| a == "--verbose");
-
-    // --font caminho\para\fonte.ttf  (opcional; sem isso usa a fonte padrão do sistema)
-    let args: Vec<String> = std::env::args().collect();
-    let font_path = args
-        .iter()
-        .position(|a| a == "--font")
-        .and_then(|i| args.get(i + 1))
-        .map(|s| s.as_str());
-
-    let mut overlay = Overlay::new(hwnd, W, H, font_path);
+    let mut overlay = Overlay::new(hwnd, W, H);
     input::spawn(event_loop.create_proxy());
 
     let keys = layout::abnt2();
+    overlay.apply_font(&theme);
     overlay.set_labels(
         &keys
             .iter()
@@ -85,23 +90,24 @@ fn main() {
             })
             .collect::<Vec<_>>(),
     );
-    let mut text_colors: Vec<[f32; 4]> = Vec::with_capacity(keys.len());
+
     let mut down = [false; 0x210];
     let mut level = vec![0.0f32; keys.len()];
-    let mut quads: Vec<Quad> = Vec::with_capacity(keys.len());
+    let mut quads: Vec<Quad> = Vec::with_capacity(keys.len() + 1);
+    let mut text_colors: Vec<[f32; 4]> = Vec::with_capacity(keys.len());
 
     let mut dirty = true;
     let mut animating_prev = false;
     let mut last_frame = Instant::now();
     let mut pending: Option<Instant> = None; // instante do 1º evento ainda não desenhado
     let mut next_top = Instant::now() + Duration::from_secs(1);
+    let mut next_theme_check = Instant::now() + Duration::from_millis(500);
 
     println!("kbview rodando. Sair: Ctrl esquerdo + Shift esquerdo + F12 (ou Ctrl+C no console).");
+    println!("Tema: {}", theme_path.display());
 
     event_loop
         .run(move |event, elwt| {
-            let _keep_alive = &window;
-
             match event {
                 Event::UserEvent(InputEvent::Key { code, down: d, t }) => {
                     let i = code as usize;
@@ -152,6 +158,39 @@ fn main() {
                         next_top = now + Duration::from_secs(1);
                     }
 
+                    // Hot-reload do tema: um stat() a cada 500 ms (custo desprezível)
+                    if now >= next_theme_check {
+                        next_theme_check = now + Duration::from_millis(500);
+                        let m = mtime(&theme_path);
+                        if m != theme_mtime {
+                            theme_mtime = m;
+                            match Theme::load_from(&theme_path) {
+                                Ok(new_theme) => {
+                                    if font_changed(&theme, &new_theme) {
+                                        overlay.apply_font(&new_theme);
+                                    }
+                                    if (theme.pos_x, theme.pos_y) != (new_theme.pos_x, new_theme.pos_y) {
+                                        window.set_outer_position(PhysicalPosition::new(
+                                            new_theme.pos_x,
+                                            new_theme.pos_y,
+                                        ));
+                                    }
+                                    theme = new_theme;
+                                    dirty = true;
+                                    if verbose {
+                                        println!("[tema] recarregado");
+                                    }
+                                }
+                                Err(e) => {
+                                    // Mantém o tema anterior se o JSON estiver inválido
+                                    if verbose {
+                                        eprintln!("[tema] erro ao ler, mantendo o anterior: {e}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if dirty {
                         let dt = if animating_prev {
                             now.duration_since(last_frame).as_secs_f32().min(0.05)
@@ -159,14 +198,24 @@ fn main() {
                             1.0 / 60.0
                         };
                         last_frame = now;
+                        let fade = (theme.fade_ms / 1000.0).max(0.001);
 
                         let mut animating = false;
                         quads.clear();
                         text_colors.clear();
+
+                        if theme.background[3] > 0.001 {
+                            quads.push(Quad {
+                                rect: [0.0, 0.0, W as f32, H as f32],
+                                color: theme.background,
+                                radius: 14.0,
+                            });
+                        }
+
                         for (i, k) in keys.iter().enumerate() {
                             let target = if down[k.code as usize] { 1.0 } else { 0.0 };
                             let l = &mut level[i];
-                            let step = dt / FADE_SECS;
+                            let step = dt / fade;
                             if *l < target {
                                 *l = (*l + step).min(target);
                             } else if *l > target {
@@ -175,7 +224,7 @@ fn main() {
                             if *l != target {
                                 animating = true;
                             }
-                            text_colors.push(lerp4(TEXT_UP, TEXT_DOWN, *l));
+                            text_colors.push(lerp4(theme.text_up, theme.text_down, *l));
                             quads.push(Quad {
                                 rect: [
                                     MARGIN + k.x * PITCH,
@@ -183,8 +232,8 @@ fn main() {
                                     k.w * PITCH - GAP,
                                     k.h * PITCH - GAP,
                                 ],
-                                color: lerp4(COLOR_UP, COLOR_DOWN, *l),
-                                radius: 8.0,
+                                color: lerp4(theme.key_up, theme.key_down, *l),
+                                radius: theme.corner_radius,
                             });
                         }
 
@@ -203,11 +252,11 @@ fn main() {
                         dirty = animating;
                     }
 
-                    // Idle: dorme até o próximo tick de topmost. Animando: ~60 FPS.
+                    // Idle: dorme até o próximo tick (topmost / checagem do tema). Animando: ~60 FPS.
                     elwt.set_control_flow(if dirty {
                         ControlFlow::WaitUntil(now + Duration::from_millis(16))
                     } else {
-                        ControlFlow::WaitUntil(next_top)
+                        ControlFlow::WaitUntil(next_top.min(next_theme_check))
                     });
                 }
                 _ => {}
