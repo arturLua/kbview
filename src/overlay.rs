@@ -9,6 +9,10 @@ use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 
 use bytemuck::{Pod, Zeroable};
+use glyphon::{
+    Attrs, Buffer, Color, Family, FontSystem, Metrics, Resolution, Shaping, SwashCache, TextArea,
+    TextAtlas, TextBounds, TextRenderer,
+};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
 use windows_sys::Win32::Foundation::{POINT, SIZE};
@@ -52,10 +56,25 @@ pub struct Overlay {
     screen_dc: isize,
     mem_dc: isize,
     bits: *mut u8,
+    // texto
+    font_system: FontSystem,
+    swash: SwashCache,
+    atlas: TextAtlas,
+    text_renderer: TextRenderer,
+    family: Option<String>,
+    labels: Vec<Label>,
+}
+
+/// Texto já modelado (shaped) e posicionado; só a cor muda a cada frame.
+struct Label {
+    buffer: Buffer,
+    left: f32,
+    top: f32,
+    bounds: [i32; 4],
 }
 
 impl Overlay {
-    pub fn new(hwnd: isize, w: u32, h: u32) -> Self {
+    pub fn new(hwnd: isize, w: u32, h: u32, font_path: Option<&str>) -> Self {
         // ---- Estilos da janela: layered + click-through + sem foco + fora do Alt-Tab ----
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
@@ -201,9 +220,65 @@ impl Overlay {
             (screen_dc, mem_dc, bits as *mut u8)
         };
 
+        // ---- Texto (glyphon) ----
+        let mut font_system = FontSystem::new(); // carrega as fontes do sistema
+        let mut family = None;
+        if let Some(path) = font_path {
+            match font_system.db_mut().load_font_file(path) {
+                Ok(()) => {
+                    family = font_system
+                        .db()
+                        .faces()
+                        .last()
+                        .and_then(|f| f.families.first().map(|(name, _)| name.clone()));
+                    println!("[fonte] carregada: {:?}", family);
+                }
+                Err(e) => eprintln!("[fonte] falha ao carregar '{path}': {e} (usando fonte padrão)"),
+            }
+        }
+        let swash = SwashCache::new();
+        let mut atlas = TextAtlas::new(&device, &queue, FORMAT);
+        let text_renderer =
+            TextRenderer::new(&mut atlas, &device, wgpu::MultisampleState::default(), None);
+
         Self {
             device, queue, pipeline, bind_group, quad_buf, target, target_view, readback,
             w, h, padded_row, hwnd, screen_dc, mem_dc, bits,
+            font_system, swash, atlas, text_renderer, family, labels: Vec::new(),
+        }
+    }
+
+    /// Define os textos (um por tecla, na mesma ordem das cores passadas em `render`).
+    /// `rect` = [x, y, w, h] em pixels. O texto é centralizado e encolhe se não couber.
+    pub fn set_labels(&mut self, items: &[(&str, [f32; 4])]) {
+        self.labels.clear();
+        for (text, r) in items {
+            let mut size = 16.0f32;
+            let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, size * 1.25));
+            buffer.set_size(&mut self.font_system, 400.0, 100.0);
+            let attrs = match &self.family {
+                Some(f) => Attrs::new().family(Family::Name(f)),
+                None => Attrs::new().family(Family::SansSerif),
+            };
+            buffer.set_text(&mut self.font_system, text, attrs, Shaping::Advanced);
+            buffer.shape_until_scroll(&mut self.font_system);
+
+            let measure = |b: &Buffer| b.layout_runs().map(|run| run.line_w).fold(0.0f32, f32::max);
+            let mut lw = measure(&buffer);
+            let avail = r[2] - 6.0;
+            if lw > avail && lw > 0.0 {
+                size = (size * avail / lw).max(7.0);
+                buffer.set_metrics(&mut self.font_system, Metrics::new(size, size * 1.25));
+                buffer.shape_until_scroll(&mut self.font_system);
+                lw = measure(&buffer);
+            }
+
+            self.labels.push(Label {
+                buffer,
+                left: r[0] + (r[2] - lw) / 2.0,
+                top: r[1] + (r[3] - size * 1.25) / 2.0,
+                bounds: [r[0] as i32, r[1] as i32, (r[0] + r[2]) as i32, (r[1] + r[3]) as i32],
+            });
         }
     }
 
@@ -214,9 +289,42 @@ impl Overlay {
         }
     }
 
-    pub fn render(&mut self, quads: &[Quad]) {
+    pub fn render(&mut self, quads: &[Quad], text_colors: &[[f32; 4]]) {
         let n = quads.len().min(MAX_QUADS as usize);
         self.queue.write_buffer(&self.quad_buf, 0, bytemuck::cast_slice(&quads[..n]));
+
+        let areas = self.labels.iter().enumerate().map(|(i, l)| {
+            let c = text_colors.get(i).copied().unwrap_or([1.0; 4]);
+            TextArea {
+                buffer: &l.buffer,
+                left: l.left,
+                top: l.top,
+                scale: 1.0,
+                bounds: TextBounds {
+                    left: l.bounds[0],
+                    top: l.bounds[1],
+                    right: l.bounds[2],
+                    bottom: l.bounds[3],
+                },
+                default_color: Color::rgba(
+                    (c[0] * 255.0) as u8,
+                    (c[1] * 255.0) as u8,
+                    (c[2] * 255.0) as u8,
+                    (c[3] * 255.0) as u8,
+                ),
+            }
+        });
+        self.text_renderer
+            .prepare(
+                &self.device,
+                &self.queue,
+                &mut self.font_system,
+                &mut self.atlas,
+                Resolution { width: self.w, height: self.h },
+                areas,
+                &mut self.swash,
+            )
+            .expect("glyphon prepare falhou");
 
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         {
@@ -238,6 +346,9 @@ impl Overlay {
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_vertex_buffer(0, self.quad_buf.slice(..));
             pass.draw(0..6, 0..n as u32);
+            self.text_renderer
+                .render(&self.atlas, &mut pass)
+                .expect("glyphon render falhou");
         }
         enc.copy_texture_to_buffer(
             wgpu::ImageCopyTexture {
@@ -257,6 +368,7 @@ impl Overlay {
             wgpu::Extent3d { width: self.w, height: self.h, depth_or_array_layers: 1 },
         );
         self.queue.submit(Some(enc.finish()));
+        self.atlas.trim();
 
         // Readback síncrono (~1 MB) e cópia linha a linha para o DIB
         let slice = self.readback.slice(..);

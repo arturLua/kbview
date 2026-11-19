@@ -19,6 +19,8 @@ const H: u32 = 320;
 
 const COLOR_UP: [f32; 4] = [0.12, 0.12, 0.14, 0.70];
 const COLOR_DOWN: [f32; 4] = [0.00, 0.67, 1.00, 0.95];
+const TEXT_UP: [f32; 4] = [0.80, 0.80, 0.85, 1.00];
+const TEXT_DOWN: [f32; 4] = [1.00, 1.00, 1.00, 1.00];
 const FADE_SECS: f32 = 0.08;
 
 fn lerp4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
@@ -55,10 +57,35 @@ fn main() {
     // no console pausa a saída) e congelaria o loop principal.
     let verbose = std::env::args().any(|a| a == "--verbose");
 
-    let mut overlay = Overlay::new(hwnd, W, H);
+    // --font caminho\para\fonte.ttf  (opcional; sem isso usa a fonte padrão do sistema)
+    let args: Vec<String> = std::env::args().collect();
+    let font_path = args
+        .iter()
+        .position(|a| a == "--font")
+        .and_then(|i| args.get(i + 1))
+        .map(|s| s.as_str());
+
+    let mut overlay = Overlay::new(hwnd, W, H, font_path);
     input::spawn(event_loop.create_proxy());
 
     let keys = layout::abnt2();
+    overlay.set_labels(
+        &keys
+            .iter()
+            .map(|k| {
+                (
+                    k.label,
+                    [
+                        MARGIN + k.x * PITCH,
+                        MARGIN + k.y * PITCH,
+                        k.w * PITCH - GAP,
+                        k.h * PITCH - GAP,
+                    ],
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+    let mut text_colors: Vec<[f32; 4]> = Vec::with_capacity(keys.len());
     let mut down = [false; 0x210];
     let mut level = vec![0.0f32; keys.len()];
     let mut quads: Vec<Quad> = Vec::with_capacity(keys.len());
@@ -88,7 +115,13 @@ fn main() {
                             let name = keys
                                 .iter()
                                 .find(|k| k.code == code)
-                                .map(|k| k.label.to_string())
+                                .map(|k| {
+                                    if code >= 0x200 {
+                                        format!("Mouse-{}", k.label)
+                                    } else {
+                                        k.label.to_string()
+                                    }
+                                })
                                 .unwrap_or_else(|| format!("0x{code:03X}"));
                             println!(
                                 "{:<8} {}   (captura -> loop: {:.2} ms)",
@@ -129,6 +162,7 @@ fn main() {
 
                         let mut animating = false;
                         quads.clear();
+                        text_colors.clear();
                         for (i, k) in keys.iter().enumerate() {
                             let target = if down[k.code as usize] { 1.0 } else { 0.0 };
                             let l = &mut level[i];
@@ -141,6 +175,7 @@ fn main() {
                             if *l != target {
                                 animating = true;
                             }
+                            text_colors.push(lerp4(TEXT_UP, TEXT_DOWN, *l));
                             quads.push(Quad {
                                 rect: [
                                     MARGIN + k.x * PITCH,
@@ -153,7 +188,7 @@ fn main() {
                             });
                         }
 
-                        overlay.render(&quads);
+                        overlay.render(&quads, &text_colors);
 
                         if let Some(t) = pending.take() {
                             if verbose {

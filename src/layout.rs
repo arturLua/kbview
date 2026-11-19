@@ -106,9 +106,9 @@ pub fn abnt2() -> Vec<Key> {
     push(&mut v, "Right", 0x4D | EXT, 17.5, 5.25, 1.0, 1.0);
 
     // Mouse
-    push(&mut v, "Mouse-L", MOUSE_BASE, 19.5, 1.25, 1.0, 1.5);
-    push(&mut v, "Mouse-M", MOUSE_BASE + 2, 20.5, 1.25, 0.5, 1.5);
-    push(&mut v, "Mouse-R", MOUSE_BASE + 1, 21.0, 1.25, 1.0, 1.5);
+    push(&mut v, "L", MOUSE_BASE, 19.5, 1.25, 1.0, 1.5);
+    push(&mut v, "M", MOUSE_BASE + 2, 20.5, 1.25, 0.5, 1.5);
+    push(&mut v, "R", MOUSE_BASE + 1, 21.0, 1.25, 1.0, 1.5);
 
     v
 }
