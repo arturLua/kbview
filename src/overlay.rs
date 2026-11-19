@@ -108,7 +108,7 @@ impl Overlay {
         }))
         .expect("nenhum adaptador de GPU encontrado");
         let info = adapter.get_info();
-        println!("[gpu] {} ({:?})", info.name, info.backend);
+        vlog!("[gpu] {} ({:?})", info.name, info.backend);
 
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
@@ -288,7 +288,7 @@ impl Overlay {
                                 family = Some(fam);
                             }
                         }
-                        Err(e) => eprintln!("[fonte] falha ao carregar '{path}': {e}"),
+                        Err(e) => vlog!("[fonte] falha ao carregar '{path}': {e}"),
                     }
                 }
             }

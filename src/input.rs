@@ -36,6 +36,9 @@ pub enum InputEvent {
     /// code = scancode (| 0x100 se estendida) ou 0x200+n para botões do mouse
     Key { code: u16, down: bool, t: Instant },
     Wheel { delta: i16 },
+    /// Enviados pelo menu da bandeja (ver tray.rs)
+    OpenSettings,
+    Quit,
 }
 
 thread_local! {
@@ -146,7 +149,7 @@ pub fn spawn(proxy: EventLoopProxy<InputEvent>) {
             wc.hInstance = hinst;
             wc.lpszClassName = class.as_ptr();
             if RegisterClassW(&wc) == 0 {
-                eprintln!("[input] RegisterClassW falhou");
+                vlog!("[input] RegisterClassW falhou");
                 return;
             }
 
@@ -166,7 +169,7 @@ pub fn spawn(proxy: EventLoopProxy<InputEvent>) {
                 null(),
             );
             if hwnd == 0 {
-                eprintln!("[input] CreateWindowExW falhou");
+                vlog!("[input] CreateWindowExW falhou");
                 return;
             }
 
@@ -180,10 +183,10 @@ pub fn spawn(proxy: EventLoopProxy<InputEvent>) {
                 size_of::<RAWINPUTDEVICE>() as u32,
             ) == 0
             {
-                eprintln!("[input] RegisterRawInputDevices falhou");
+                vlog!("[input] RegisterRawInputDevices falhou");
                 return;
             }
-            println!("[input] Raw Input registrado (teclado + mouse, global)");
+            vlog!("[input] Raw Input registrado (teclado + mouse, global)");
 
             let mut msg: MSG = zeroed();
             while GetMessageW(&mut msg, 0, 0, 0) > 0 {

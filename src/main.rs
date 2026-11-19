@@ -1,16 +1,52 @@
+#![windows_subsystem = "windows"] // sem janela de console
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
+
+// ---------------------------------------------------------------------------------------
+// Log opcional em arquivo (kbview.log, ao lado do .exe), ligado com --verbose.
+// Sem console não há onde dar println!, e escrever em arquivo nunca bloqueia o loop como
+// o console (QuickEdit) fazia. Definido ANTES dos `mod` para os módulos enxergarem vlog!.
+// ---------------------------------------------------------------------------------------
+static LOG: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
+
+fn log_line(msg: &str) {
+    if let Some(m) = LOG.get() {
+        if let Ok(mut f) = m.lock() {
+            let _ = writeln!(f, "{msg}");
+        }
+    }
+}
+
+macro_rules! vlog {
+    ($($t:tt)*) => {
+        if $crate::LOG.get().is_some() {
+            $crate::log_line(&format!($($t)*));
+        }
+    };
+}
+
+mod config_ui;
 mod input;
 mod layout;
 mod overlay;
 mod theme;
-
-use std::path::Path;
-use std::time::{Duration, Instant, SystemTime};
+mod tray;
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{Event, WindowEvent};
 use winit::event_loop::{ControlFlow, EventLoopBuilder};
 use winit::window::{WindowBuilder, WindowLevel};
+
+use windows_sys::Win32::Foundation::GetLastError;
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+};
 
 use input::InputEvent;
 use layout::{GAP, MARGIN, PITCH};
@@ -40,10 +76,87 @@ fn font_changed(a: &Theme, b: &Theme) -> bool {
         || a.font_size != b.font_size
 }
 
+fn exe_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Sem console, um panic seria invisível: grava em kbview-crash.log ao lado do .exe.
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let msg = format!("{info}\n\n{}", std::backtrace::Backtrace::force_capture());
+        let _ = std::fs::write(exe_dir().join("kbview-crash.log"), msg);
+    }));
+}
+
+/// Mutex nomeado: impede dois overlays ao mesmo tempo. O handle fica aberto até o processo morrer.
+fn already_running() -> bool {
+    unsafe {
+        let name = wide("Local\\kbview_single_instance");
+        let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        h != 0 && GetLastError() == 183 // ERROR_ALREADY_EXISTS
+    }
+}
+
+fn focus_settings() {
+    unsafe {
+        let title = wide(config_ui::TITLE);
+        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        if hwnd != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+/// Abre o painel como processo filho (este mesmo .exe com --config). Se já estiver aberto,
+/// só traz a janela para a frente.
+fn open_settings(child: &mut Option<Child>) {
+    if let Some(c) = child.as_mut() {
+        if matches!(c.try_wait(), Ok(None)) {
+            focus_settings();
+            return;
+        }
+    }
+    match std::env::current_exe().and_then(|exe| Command::new(exe).arg("--config").spawn()) {
+        Ok(c) => *child = Some(c),
+        Err(e) => vlog!("[tray] falha ao abrir propriedades: {e}"),
+    }
+}
+
+fn kill_child(child: &mut Option<Child>) {
+    if let Some(c) = child.as_mut() {
+        let _ = c.kill();
+    }
+}
+
 fn main() {
-    // Logs no console só com --verbose: println! pode BLOQUEAR (QuickEdit/seleção no
-    // console pausa a saída) e congelaria o loop principal.
-    let verbose = std::env::args().any(|a| a == "--verbose");
+    install_panic_hook();
+    let args: Vec<String> = std::env::args().collect();
+
+    // Modo painel: só a janela de propriedades, sem overlay nem captura de input.
+    if args.iter().any(|a| a == "--config") {
+        if let Err(e) = config_ui::run() {
+            let _ = std::fs::write(exe_dir().join("kbview-crash.log"), format!("painel: {e}"));
+        }
+        return;
+    }
+
+    if args.iter().any(|a| a == "--verbose") {
+        if let Ok(f) = std::fs::File::create(exe_dir().join("kbview.log")) {
+            let _ = LOG.set(Mutex::new(f));
+        }
+    }
+
+    if already_running() {
+        return; // já existe um overlay rodando (use o ícone da bandeja)
+    }
 
     let theme_path = Theme::path();
     let mut theme = Theme::load_from(&theme_path).unwrap_or_default();
@@ -71,6 +184,16 @@ fn main() {
 
     let mut overlay = Overlay::new(hwnd, W, H);
     input::spawn(event_loop.create_proxy());
+
+    // Ícone da bandeja (precisa viver até o fim do loop)
+    let tray = match tray::create(event_loop.create_proxy()) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            vlog!("[tray] falha ao criar ícone: {e}");
+            None
+        }
+    };
+    let mut settings_child: Option<Child> = None;
 
     let keys = layout::abnt2();
     overlay.apply_font(&theme);
@@ -103,11 +226,12 @@ fn main() {
     let mut next_top = Instant::now() + Duration::from_secs(1);
     let mut next_theme_check = Instant::now() + Duration::from_millis(500);
 
-    println!("kbview rodando. Sair: Ctrl esquerdo + Shift esquerdo + F12 (ou Ctrl+C no console).");
-    println!("Tema: {}", theme_path.display());
+    vlog!("kbview iniciado. Tema: {}", theme_path.display());
 
     event_loop
         .run(move |event, elwt| {
+            let _keep_alive = (&window, &tray);
+
             match event {
                 Event::UserEvent(InputEvent::Key { code, down: d, t }) => {
                     let i = code as usize;
@@ -117,38 +241,43 @@ fn main() {
                         dirty = true;
                         pending.get_or_insert(t);
 
-                        if verbose {
-                            let name = keys
-                                .iter()
-                                .find(|k| k.code == code)
-                                .map(|k| {
-                                    if code >= 0x200 {
-                                        format!("Mouse-{}", k.label)
-                                    } else {
-                                        k.label.to_string()
-                                    }
-                                })
-                                .unwrap_or_else(|| format!("0x{code:03X}"));
-                            println!(
-                                "{:<8} {}   (captura -> loop: {:.2} ms)",
-                                name,
-                                if d { "DOWN" } else { "UP  " },
-                                t.elapsed().as_secs_f64() * 1000.0
-                            );
-                        }
+                        let name = keys
+                            .iter()
+                            .find(|k| k.code == code)
+                            .map(|k| {
+                                if code >= 0x200 {
+                                    format!("Mouse-{}", k.label)
+                                } else {
+                                    k.label.to_string()
+                                }
+                            })
+                            .unwrap_or_else(|| format!("0x{code:03X}"));
+                        vlog!(
+                            "{:<8} {}   (captura -> loop: {:.2} ms)",
+                            name,
+                            if d { "DOWN" } else { "UP  " },
+                            t.elapsed().as_secs_f64() * 1000.0
+                        );
 
                         // Saída de emergência: LCtrl + LShift + F12
                         if d && down[0x1D] && down[0x2A] && down[0x58] {
+                            kill_child(&mut settings_child);
                             elwt.exit();
                         }
                     }
                 }
                 Event::UserEvent(InputEvent::Wheel { delta }) => {
-                    if verbose {
-                        println!("Scroll   {}", if delta > 0 { "UP" } else { "DOWN" });
-                    }
+                    vlog!("Scroll   {}", if delta > 0 { "UP" } else { "DOWN" });
                 }
-                Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => elwt.exit(),
+                Event::UserEvent(InputEvent::OpenSettings) => open_settings(&mut settings_child),
+                Event::UserEvent(InputEvent::Quit) => {
+                    kill_child(&mut settings_child);
+                    elwt.exit();
+                }
+                Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                    kill_child(&mut settings_child);
+                    elwt.exit();
+                }
 
                 Event::AboutToWait => {
                     let now = Instant::now();
@@ -177,15 +306,11 @@ fn main() {
                                     }
                                     theme = new_theme;
                                     dirty = true;
-                                    if verbose {
-                                        println!("[tema] recarregado");
-                                    }
+                                    vlog!("[tema] recarregado");
                                 }
                                 Err(e) => {
                                     // Mantém o tema anterior se o JSON estiver inválido
-                                    if verbose {
-                                        eprintln!("[tema] erro ao ler, mantendo o anterior: {e}");
-                                    }
+                                    vlog!("[tema] erro ao ler, mantendo o anterior: {e}");
                                 }
                             }
                         }
@@ -240,12 +365,10 @@ fn main() {
                         overlay.render(&quads, &text_colors);
 
                         if let Some(t) = pending.take() {
-                            if verbose {
-                                println!(
-                                    "   -> latência até entregar o frame ao DWM: {:.2} ms",
-                                    t.elapsed().as_secs_f64() * 1000.0
-                                );
-                            }
+                            vlog!(
+                                "   -> latência até entregar o frame ao DWM: {:.2} ms",
+                                t.elapsed().as_secs_f64() * 1000.0
+                            );
                         }
 
                         animating_prev = animating;

@@ -1,15 +1,14 @@
-#![windows_subsystem = "windows"] // sem janela de console
-
-//! Painel de propriedades do kbview. Edita o theme.json; o overlay recarrega sozinho.
-
-#[path = "../theme.rs"]
-mod theme;
+//! Painel de propriedades. Roda quando o app é iniciado com `--config`
+//! (o menu da bandeja faz isso). Edita o theme.json; o overlay recarrega sozinho.
 
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use theme::Theme;
+
+use crate::theme::Theme;
+
+pub const TITLE: &str = "kbview - Propriedades";
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
@@ -181,16 +180,12 @@ impl eframe::App for App {
     }
 }
 
-fn main() -> eframe::Result<()> {
+pub fn run() -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([500.0, 380.0])
-            .with_title("kbview - Propriedades"),
+            .with_title(TITLE),
         ..Default::default()
     };
-    eframe::run_native(
-        "kbview - Propriedades",
-        options,
-        Box::new(|_cc| Box::new(App::new())),
-    )
+    eframe::run_native(TITLE, options, Box::new(|_cc| Box::new(App::new()))).map_err(|e| e.to_string())
 }
