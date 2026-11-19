@@ -62,6 +62,7 @@ pub struct Overlay {
     atlas: TextAtlas,
     text_renderer: TextRenderer,
     family: Option<String>,
+    face_pos: Option<usize>,
     labels: Vec<Label>,
 }
 
@@ -223,18 +224,33 @@ impl Overlay {
         // ---- Texto (glyphon) ----
         let mut font_system = FontSystem::new(); // carrega as fontes do sistema
         let mut family = None;
+        let mut face_pos: Option<usize> = None;
         if let Some(path) = font_path {
             // Guarda os ids existentes para descobrir QUAL face é a do arquivo carregado
             let before: Vec<_> = font_system.db().faces().into_iter().map(|f| f.id).collect();
             match font_system.db_mut().load_font_file(path) {
                 Ok(()) => {
-                    let new_families: Vec<String> = font_system
+                    let new_faces: Vec<(usize, String, String)> = font_system
                         .db()
                         .faces()
                         .into_iter()
-                        .filter(|f| !before.contains(&f.id))
-                        .filter_map(|f| f.families.first().map(|(name, _)| name.clone()))
+                        .enumerate()
+                        .filter(|(_, f)| !before.contains(&f.id))
+                        .filter_map(|(i, f)| {
+                            f.families.first().map(|(name, _)| {
+                                (
+                                    i,
+                                    name.clone(),
+                                    format!("peso={:?} largura={:?} estilo={:?}", f.weight, f.stretch, f.style),
+                                )
+                            })
+                        })
                         .collect();
+                    let new_families: Vec<String> = new_faces.iter().map(|x| x.1.clone()).collect();
+                    if let Some((i, _, props)) = new_faces.first() {
+                        face_pos = Some(*i);
+                        println!("[fonte] propriedades: {props}");
+                    }
                     if new_families.is_empty() {
                         eprintln!("[fonte] '{path}' carregou mas não trouxe nenhuma face válida (arquivo inválido?). Usando fonte padrão.");
                     } else {
@@ -254,7 +270,7 @@ impl Overlay {
         Self {
             device, queue, pipeline, bind_group, quad_buf, target, target_view, readback,
             w, h, padded_row, hwnd, screen_dc, mem_dc, bits,
-            font_system, swash, atlas, text_renderer, family, labels: Vec::new(),
+            font_system, swash, atlas, text_renderer, family, face_pos, labels: Vec::new(),
         }
     }
 
@@ -266,10 +282,23 @@ impl Overlay {
             let mut size = 16.0f32;
             let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, size * 1.25));
             buffer.set_size(&mut self.font_system, 400.0, 100.0);
-            let attrs = match &self.family {
+            // O cosmic-text só usa uma face se peso/largura/estilo baterem EXATAMENTE com o
+            // pedido; então pedimos os mesmos valores da fonte carregada (ex.: Medium/Condensed).
+            let props = self.face_pos.and_then(|p| {
+                self.font_system
+                    .db()
+                    .faces()
+                    .into_iter()
+                    .nth(p)
+                    .map(|f| (f.weight, f.stretch, f.style))
+            });
+            let mut attrs = match &self.family {
                 Some(f) => Attrs::new().family(Family::Name(f)),
                 None => Attrs::new().family(Family::SansSerif),
             };
+            if let Some((w, s, st)) = props {
+                attrs = attrs.weight(w).stretch(s).style(st);
+            }
             buffer.set_text(&mut self.font_system, text, attrs, Shaping::Advanced);
             buffer.shape_until_scroll(&mut self.font_system);
 
