@@ -29,6 +29,9 @@ pub struct Theme {
     // Posição do overlay (pixels físicos, canto superior esquerdo)
     pub pos_x: i32,
     pub pos_y: i32,
+
+    // Layout ativo: nome do arquivo em layouts\ (sem .json)
+    pub layout: String,
 }
 
 impl Default for Theme {
@@ -47,6 +50,7 @@ impl Default for Theme {
             fade_ms: 80.0,
             pos_x: 100,
             pos_y: 100,
+            layout: "abnt2-completo".to_string(),
         }
     }
 }

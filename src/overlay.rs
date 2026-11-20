@@ -16,7 +16,8 @@ use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
 use windows_sys::Win32::Foundation::{POINT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, GetDC, SelectObject, BITMAPINFO, BLENDFUNCTION,
+    CreateCompatibleDC, CreateDIBSection, DeleteObject, GetDC, SelectObject, BITMAPINFO,
+    BLENDFUNCTION,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, UpdateLayeredWindow, GWL_EXSTYLE,
@@ -65,6 +66,8 @@ pub struct Overlay {
     screen_dc: isize,
     mem_dc: isize,
     bits: *mut u8,
+    bmp: isize,
+    bgl: wgpu::BindGroupLayout,
     // texto
     font_system: FontSystem,
     swash: SwashCache,
@@ -208,7 +211,7 @@ impl Overlay {
         });
 
         // ---- DIB (BGRA 32bpp top-down) que o DWM vai compor ----
-        let (screen_dc, mem_dc, bits) = unsafe {
+        let (screen_dc, mem_dc, bmp, bits) = unsafe {
             let screen_dc = GetDC(0);
             let mem_dc = CreateCompatibleDC(screen_dc);
             let mut bmi: BITMAPINFO = zeroed();
@@ -222,7 +225,7 @@ impl Overlay {
             let bmp = CreateDIBSection(screen_dc, &bmi, 0, &mut bits, 0, 0);
             assert!(bmp != 0 && !bits.is_null(), "CreateDIBSection falhou");
             SelectObject(mem_dc, bmp);
-            (screen_dc, mem_dc, bits as *mut u8)
+            (screen_dc, mem_dc, bmp, bits as *mut u8)
         };
 
         // ---- Texto (glyphon) ----
@@ -234,7 +237,7 @@ impl Overlay {
 
         Self {
             device, queue, pipeline, bind_group, quad_buf, target, target_view, readback,
-            w, h, padded_row, hwnd, screen_dc, mem_dc, bits,
+            w, h, padded_row, hwnd, screen_dc, mem_dc, bits, bmp, bgl,
             font_system, swash, atlas, text_renderer,
             family: None,
             face_pos: None,
@@ -242,6 +245,64 @@ impl Overlay {
             loaded_font: None,
             label_items: Vec::new(),
             labels: Vec::new(),
+        }
+    }
+
+    /// Muda o tamanho do canvas (cada layout tem o seu). Recria textura, readback,
+    /// uniform e o DIB; a janela é redimensionada pelo próprio UpdateLayeredWindow.
+    pub fn resize(&mut self, w: u32, h: u32) {
+        if w == self.w && h == self.h {
+            return;
+        }
+        self.w = w;
+        self.h = h;
+        self.padded_row = (w * 4 + 255) / 256 * 256;
+
+        self.target = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("target"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        self.target_view = self.target.create_view(&wgpu::TextureViewDescriptor::default());
+
+        self.readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: (self.padded_row * h) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let globals = self.device.create_buffer_init(&BufferInitDescriptor {
+            label: Some("globals"),
+            contents: bytemuck::cast_slice(&[w as f32, h as f32, 0.0f32, 0.0f32]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        self.bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.bgl,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() }],
+        });
+
+        unsafe {
+            let mut bmi: BITMAPINFO = zeroed();
+            bmi.bmiHeader.biSize = size_of::<windows_sys::Win32::Graphics::Gdi::BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w as i32;
+            bmi.bmiHeader.biHeight = -(h as i32);
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = 0;
+            let mut bits: *mut c_void = null_mut();
+            let bmp = CreateDIBSection(self.screen_dc, &bmi, 0, &mut bits, 0, 0);
+            assert!(bmp != 0 && !bits.is_null(), "CreateDIBSection falhou (resize)");
+            SelectObject(self.mem_dc, bmp);
+            DeleteObject(self.bmp); // o bitmap antigo já foi desselecionado
+            self.bmp = bmp;
+            self.bits = bits as *mut u8;
         }
     }
 

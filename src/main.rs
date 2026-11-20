@@ -49,12 +49,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use input::InputEvent;
-use layout::{GAP, MARGIN, PITCH};
+use layout::{Layout, ResolvedLayout, WHEEL_UP};
 use overlay::{Overlay, Quad};
 use theme::Theme;
 
-const W: u32 = 1100;
-const H: u32 = 320;
+/// Quanto tempo a "tecla" de scroll fica acesa a cada tick da roda.
+const WHEEL_FLASH: Duration = Duration::from_millis(120);
 
 fn lerp4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
     [
@@ -136,6 +136,34 @@ fn kill_child(child: &mut Option<Child>) {
     }
 }
 
+/// Carrega o layout pelo nome; se o arquivo sumiu ou está inválido, usa o ABNT2 embutido.
+fn load_layout(name: &str) -> ResolvedLayout {
+    match Layout::load(name) {
+        Ok(l) => {
+            let r = l.resolve();
+            vlog!("[layout] '{name}' carregado: {} teclas, {}x{}", r.keys.len(), r.width, r.height);
+            r
+        }
+        Err(e) => {
+            vlog!("[layout] erro em '{name}': {e} (usando ABNT2 embutido)");
+            layout::abnt2().resolve()
+        }
+    }
+}
+
+/// Aplica um layout: redimensiona o canvas, refaz os textos e zera os níveis de fade.
+fn apply_layout(overlay: &mut Overlay, rl: &ResolvedLayout, level: &mut Vec<f32>) {
+    overlay.resize(rl.width, rl.height);
+    overlay.set_labels(
+        &rl.keys
+            .iter()
+            .map(|k| (k.label.as_str(), k.rect))
+            .collect::<Vec<_>>(),
+    );
+    level.clear();
+    level.resize(rl.keys.len(), 0.0);
+}
+
 fn main() {
     install_panic_hook();
     let args: Vec<String> = std::env::args().collect();
@@ -158,9 +186,15 @@ fn main() {
         return; // já existe um overlay rodando (use o ícone da bandeja)
     }
 
+    layout::ensure_defaults();
+
     let theme_path = Theme::path();
     let mut theme = Theme::load_from(&theme_path).unwrap_or_default();
     let mut theme_mtime = mtime(&theme_path);
+
+    let mut rl = load_layout(&theme.layout);
+    let mut layout_path = Layout::path_of(&theme.layout);
+    let mut layout_mtime = mtime(&layout_path);
 
     let event_loop = EventLoopBuilder::<InputEvent>::with_user_event()
         .build()
@@ -170,7 +204,7 @@ fn main() {
         .with_title("kbview")
         .with_decorations(false)
         .with_resizable(false)
-        .with_inner_size(PhysicalSize::new(W, H))
+        .with_inner_size(PhysicalSize::new(rl.width, rl.height))
         .with_position(PhysicalPosition::new(theme.pos_x, theme.pos_y))
         .with_window_level(WindowLevel::AlwaysOnTop)
         .build(&event_loop)
@@ -182,7 +216,7 @@ fn main() {
         _ => unreachable!("somente Windows"),
     };
 
-    let mut overlay = Overlay::new(hwnd, W, H);
+    let mut overlay = Overlay::new(hwnd, rl.width, rl.height);
     input::spawn(event_loop.create_proxy());
 
     // Ícone da bandeja (precisa viver até o fim do loop)
@@ -195,29 +229,14 @@ fn main() {
     };
     let mut settings_child: Option<Child> = None;
 
-    let keys = layout::abnt2();
-    overlay.apply_font(&theme);
-    overlay.set_labels(
-        &keys
-            .iter()
-            .map(|k| {
-                (
-                    k.label,
-                    [
-                        MARGIN + k.x * PITCH,
-                        MARGIN + k.y * PITCH,
-                        k.w * PITCH - GAP,
-                        k.h * PITCH - GAP,
-                    ],
-                )
-            })
-            .collect::<Vec<_>>(),
-    );
-
     let mut down = [false; 0x210];
-    let mut level = vec![0.0f32; keys.len()];
-    let mut quads: Vec<Quad> = Vec::with_capacity(keys.len() + 1);
-    let mut text_colors: Vec<[f32; 4]> = Vec::with_capacity(keys.len());
+    let mut level: Vec<f32> = Vec::new();
+    overlay.apply_font(&theme);
+    apply_layout(&mut overlay, &rl, &mut level);
+
+    let mut wheel_until: [Option<Instant>; 2] = [None, None];
+    let mut quads: Vec<Quad> = Vec::with_capacity(rl.keys.len() + 1);
+    let mut text_colors: Vec<[f32; 4]> = Vec::with_capacity(rl.keys.len());
 
     let mut dirty = true;
     let mut animating_prev = false;
@@ -241,14 +260,15 @@ fn main() {
                         dirty = true;
                         pending.get_or_insert(t);
 
-                        let name = keys
+                        let name = rl
+                            .keys
                             .iter()
                             .find(|k| k.code == code)
                             .map(|k| {
                                 if code >= 0x200 {
                                     format!("Mouse-{}", k.label)
                                 } else {
-                                    k.label.to_string()
+                                    k.label.clone()
                                 }
                             })
                             .unwrap_or_else(|| format!("0x{code:03X}"));
@@ -267,6 +287,12 @@ fn main() {
                     }
                 }
                 Event::UserEvent(InputEvent::Wheel { delta }) => {
+                    // A roda não tem "soltar": acendemos a tecla e apagamos depois de WHEEL_FLASH
+                    let idx = if delta > 0 { 0usize } else { 1usize };
+                    down[WHEEL_UP as usize + idx] = true;
+                    wheel_until[idx] = Some(Instant::now() + WHEEL_FLASH);
+                    dirty = true;
+                    pending.get_or_insert(Instant::now());
                     vlog!("Scroll   {}", if delta > 0 { "UP" } else { "DOWN" });
                 }
                 Event::UserEvent(InputEvent::OpenSettings) => open_settings(&mut settings_child),
@@ -287,9 +313,21 @@ fn main() {
                         next_top = now + Duration::from_secs(1);
                     }
 
-                    // Hot-reload do tema: um stat() a cada 500 ms (custo desprezível)
+                    // Apaga as teclas de scroll depois do flash
+                    for idx in 0..2 {
+                        if let Some(t) = wheel_until[idx] {
+                            if now >= t {
+                                wheel_until[idx] = None;
+                                down[WHEEL_UP as usize + idx] = false;
+                                dirty = true;
+                            }
+                        }
+                    }
+
+                    // Hot-reload do tema e do layout: alguns stat() a cada 500 ms (custo desprezível)
                     if now >= next_theme_check {
                         next_theme_check = now + Duration::from_millis(500);
+
                         let m = mtime(&theme_path);
                         if m != theme_mtime {
                             theme_mtime = m;
@@ -314,6 +352,17 @@ fn main() {
                                 }
                             }
                         }
+
+                        // Layout: recarrega se trocou o nome (painel) ou se o arquivo foi editado
+                        let cur_path = Layout::path_of(&theme.layout);
+                        let lm = mtime(&cur_path);
+                        if cur_path != layout_path || lm != layout_mtime {
+                            layout_path = cur_path;
+                            layout_mtime = lm;
+                            rl = load_layout(&theme.layout);
+                            apply_layout(&mut overlay, &rl, &mut level);
+                            dirty = true;
+                        }
                     }
 
                     if dirty {
@@ -331,13 +380,13 @@ fn main() {
 
                         if theme.background[3] > 0.001 {
                             quads.push(Quad {
-                                rect: [0.0, 0.0, W as f32, H as f32],
+                                rect: [0.0, 0.0, rl.width as f32, rl.height as f32],
                                 color: theme.background,
                                 radius: 14.0,
                             });
                         }
 
-                        for (i, k) in keys.iter().enumerate() {
+                        for (i, k) in rl.keys.iter().enumerate() {
                             let target = if down[k.code as usize] { 1.0 } else { 0.0 };
                             let l = &mut level[i];
                             let step = dt / fade;
@@ -351,12 +400,7 @@ fn main() {
                             }
                             text_colors.push(lerp4(theme.text_up, theme.text_down, *l));
                             quads.push(Quad {
-                                rect: [
-                                    MARGIN + k.x * PITCH,
-                                    MARGIN + k.y * PITCH,
-                                    k.w * PITCH - GAP,
-                                    k.h * PITCH - GAP,
-                                ],
+                                rect: k.rect,
                                 color: lerp4(theme.key_up, theme.key_down, *l),
                                 radius: theme.corner_radius,
                             });
@@ -375,11 +419,16 @@ fn main() {
                         dirty = animating;
                     }
 
-                    // Idle: dorme até o próximo tick (topmost / checagem do tema). Animando: ~60 FPS.
+                    // Idle: dorme até o próximo tick (topmost / tema / fim do flash da roda).
+                    // Animando: ~60 FPS.
+                    let mut wake = next_top.min(next_theme_check);
+                    for t in wheel_until.iter().flatten() {
+                        wake = wake.min(*t);
+                    }
                     elwt.set_control_flow(if dirty {
                         ControlFlow::WaitUntil(now + Duration::from_millis(16))
                     } else {
-                        ControlFlow::WaitUntil(next_top.min(next_theme_check))
+                        ControlFlow::WaitUntil(wake)
                     });
                 }
                 _ => {}

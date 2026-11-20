@@ -1,33 +1,258 @@
-//! Layout ABNT2 hardcoded (protótipo). Medidas em "unidades de tecla".
-//! Código da tecla = scancode (| EXT para teclas estendidas) ou MOUSE_BASE+n.
+//! Layouts de teclado em arquivos JSON, na pasta `layouts\` ao lado do .exe.
+//!
+//! Medidas em "unidades de tecla" (1.0 = uma tecla). Cada tecla é um scancode
+//! (com `"extended": true` para as estendidas: setas, Win, AltGr, Ctrl direito...)
+//! ou um elemento do mouse (`"mouse": "left"`).
 
-pub const PITCH: f32 = 48.0; // pixels por unidade
-pub const GAP: f32 = 4.0;
-pub const MARGIN: f32 = 8.0;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
 pub const EXT: u16 = 0x100;
 pub const MOUSE_BASE: u16 = 0x200;
+pub const WHEEL_UP: u16 = MOUSE_BASE + 5;
+pub const WHEEL_DOWN: u16 = MOUSE_BASE + 6;
 
-pub struct Key {
-    pub label: &'static str,
-    pub code: u16,
+/// A ordem tem que casar com os índices de botões em input.rs (left, right, middle, x1, x2).
+const MOUSE_NAMES: [&str; 7] = ["left", "right", "middle", "x1", "x2", "wheel_up", "wheel_down"];
+
+fn one() -> f32 {
+    1.0
+}
+fn d_pitch() -> f32 {
+    48.0
+}
+fn d_gap() -> f32 {
+    4.0
+}
+fn d_margin() -> f32 {
+    8.0
+}
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+// scancode aceita número (16) ou texto ("0x10") no JSON; é gravado como "0x10".
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Code {
+    N(u16),
+    S(String),
+}
+
+fn de_scancode<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u16>, D::Error> {
+    match Option::<Code>::deserialize(d)? {
+        None => Ok(None),
+        Some(Code::N(n)) => Ok(Some(n)),
+        Some(Code::S(s)) => {
+            let t = s.trim();
+            let parsed = match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                Some(h) => u16::from_str_radix(h, 16),
+                None => t.parse::<u16>(),
+            };
+            parsed
+                .map(Some)
+                .map_err(|_| serde::de::Error::custom(format!("scancode inválido: {s}")))
+        }
+    }
+}
+
+fn ser_scancode<S: Serializer>(v: &Option<u16>, s: S) -> Result<S::Ok, S::Error> {
+    match v {
+        Some(n) => s.serialize_str(&format!("0x{n:02X}")),
+        None => s.serialize_none(),
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct KeyDef {
+    pub label: String,
+    #[serde(
+        default,
+        deserialize_with = "de_scancode",
+        serialize_with = "ser_scancode",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scancode: Option<u16>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub extended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mouse: Option<String>,
     pub x: f32,
     pub y: f32,
+    #[serde(default = "one")]
     pub w: f32,
+    #[serde(default = "one")]
     pub h: f32,
 }
 
-fn push(v: &mut Vec<Key>, label: &'static str, code: u16, x: f32, y: f32, w: f32, h: f32) {
-    v.push(Key { label, code, x, y, w, h });
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Layout {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "d_pitch")]
+    pub pitch: f32,
+    #[serde(default = "d_gap")]
+    pub gap: f32,
+    #[serde(default = "d_margin")]
+    pub margin: f32,
+    pub keys: Vec<KeyDef>,
+}
+
+/// Tecla pronta para desenhar: código de estado + retângulo em pixels.
+pub struct Key {
+    pub label: String,
+    pub code: u16,
+    pub rect: [f32; 4], // x, y, w, h em pixels
+}
+
+pub struct ResolvedLayout {
+    pub keys: Vec<Key>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Layout {
+    pub fn dir() -> PathBuf {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("layouts")))
+            .unwrap_or_else(|| PathBuf::from("layouts"))
+    }
+
+    pub fn path_of(name: &str) -> PathBuf {
+        Self::dir().join(format!("{name}.json"))
+    }
+
+    /// Nomes (sem .json) dos layouts disponíveis, em ordem alfabética.
+    pub fn list() -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(Self::dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.extension().and_then(|x| x.to_str()) == Some("json") {
+                    p.file_stem().and_then(|s| s.to_str()).map(|s| s.to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    pub fn load(name: &str) -> Result<Layout, String> {
+        if name.is_empty() || name.contains(|c| c == '/' || c == '\\' || c == ':') {
+            return Err(format!("nome de layout inválido: '{name}'"));
+        }
+        let s = std::fs::read_to_string(Self::path_of(name)).map_err(|e| e.to_string())?;
+        serde_json::from_str(&s).map_err(|e| e.to_string())
+    }
+
+    /// Converte para teclas em pixels e calcula o tamanho do canvas.
+    /// Entradas sem scancode nem mouse válido são ignoradas.
+    pub fn resolve(&self) -> ResolvedLayout {
+        let pitch = self.pitch.max(8.0);
+        let gap = self.gap.max(0.0);
+        let margin = self.margin.max(0.0);
+
+        let mut keys = Vec::with_capacity(self.keys.len());
+        let (mut max_x, mut max_y) = (0.0f32, 0.0f32);
+
+        for d in &self.keys {
+            let code = if let Some(m) = &d.mouse {
+                match MOUSE_NAMES.iter().position(|n| n.eq_ignore_ascii_case(m)) {
+                    Some(i) => MOUSE_BASE + i as u16,
+                    None => continue,
+                }
+            } else if let Some(sc) = d.scancode {
+                if sc > 0xFF {
+                    continue;
+                }
+                sc | if d.extended { EXT } else { 0 }
+            } else {
+                continue;
+            };
+
+            keys.push(Key {
+                label: d.label.clone(),
+                code,
+                rect: [
+                    margin + d.x * pitch,
+                    margin + d.y * pitch,
+                    d.w * pitch - gap,
+                    d.h * pitch - gap,
+                ],
+            });
+            max_x = max_x.max(d.x + d.w);
+            max_y = max_y.max(d.y + d.h);
+        }
+
+        ResolvedLayout {
+            keys,
+            width: ((max_x * pitch - gap + 2.0 * margin).ceil() as u32).max(64),
+            height: ((max_y * pitch - gap + 2.0 * margin).ceil() as u32).max(64),
+        }
+    }
+
+    /// JSON legível: cabeçalho + uma tecla por linha.
+    pub fn to_json_string(&self) -> String {
+        let mut s = String::from("{\n");
+        s.push_str(&format!("  \"name\": {},\n", serde_json::to_string(&self.name).unwrap_or_default()));
+        s.push_str(&format!(
+            "  \"pitch\": {},\n  \"gap\": {},\n  \"margin\": {},\n",
+            self.pitch, self.gap, self.margin
+        ));
+        s.push_str("  \"keys\": [\n");
+        for (i, k) in self.keys.iter().enumerate() {
+            s.push_str("    ");
+            s.push_str(&serde_json::to_string(k).unwrap_or_default());
+            if i + 1 < self.keys.len() {
+                s.push(',');
+            }
+            s.push('\n');
+        }
+        s.push_str("  ]\n}\n");
+        s
+    }
+}
+
+/// Grava os layouts embutidos em `layouts\` se ainda não existirem (nunca sobrescreve).
+pub fn ensure_defaults() {
+    let dir = Layout::dir();
+    let _ = std::fs::create_dir_all(&dir);
+    for (file, layout) in [("abnt2-completo", abnt2()), ("jogos", jogos())] {
+        let p = dir.join(format!("{file}.json"));
+        if !p.exists() {
+            let _ = std::fs::write(p, layout.to_json_string());
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------------------
+// Layouts embutidos
+// ----------------------------------------------------------------------------------------
+
+/// `code` = scancode | EXT para estendidas, ou MOUSE_BASE + n para o mouse.
+fn push(v: &mut Vec<KeyDef>, label: &str, code: u16, x: f32, y: f32, w: f32, h: f32) {
+    let (scancode, extended, mouse) = if code >= MOUSE_BASE {
+        (None, false, Some(MOUSE_NAMES[(code - MOUSE_BASE) as usize].to_string()))
+    } else {
+        (Some(code & 0xFF), code & EXT != 0, None)
+    };
+    v.push(KeyDef { label: label.to_string(), scancode, extended, mouse, x, y, w, h });
 }
 
 /// Sequência de teclas 1x1 a partir de x0.
-fn run(v: &mut Vec<Key>, y: f32, x0: f32, items: &[(&'static str, u16)]) {
+fn run(v: &mut Vec<KeyDef>, y: f32, x0: f32, items: &[(&str, u16)]) {
     for (i, (l, c)) in items.iter().enumerate() {
         push(v, l, *c, x0 + i as f32, y, 1.0, 1.0);
     }
 }
 
-pub fn abnt2() -> Vec<Key> {
+pub fn abnt2() -> Layout {
     let mut v = Vec::new();
 
     // Fileira de funções
@@ -105,10 +330,41 @@ pub fn abnt2() -> Vec<Key> {
     push(&mut v, "Down", 0x50 | EXT, 16.5, 5.25, 1.0, 1.0);
     push(&mut v, "Right", 0x4D | EXT, 17.5, 5.25, 1.0, 1.0);
 
-    // Mouse
+    // Mouse (botões + roda)
     push(&mut v, "L", MOUSE_BASE, 19.5, 1.25, 1.0, 1.5);
     push(&mut v, "M", MOUSE_BASE + 2, 20.5, 1.25, 0.5, 1.5);
     push(&mut v, "R", MOUSE_BASE + 1, 21.0, 1.25, 1.0, 1.5);
+    push(&mut v, "^", WHEEL_UP, 20.5, 2.75, 0.5, 0.75);
+    push(&mut v, "v", WHEEL_DOWN, 20.5, 3.5, 0.5, 0.75);
 
-    v
+    Layout { name: "ABNT2 completo".into(), pitch: 48.0, gap: 4.0, margin: 8.0, keys: v }
+}
+
+/// Layout enxuto para jogos: Q W E R / A S D F G / Shift X / Ctrl Alt Espaço / setas / mouse.
+pub fn jogos() -> Layout {
+    let mut v = Vec::new();
+
+    run(&mut v, 0.0, 0.5, &[("Q", 0x10), ("W", 0x11), ("E", 0x12), ("R", 0x13)]);
+    run(&mut v, 1.0, 0.75, &[("A", 0x1E), ("S", 0x1F), ("D", 0x20), ("F", 0x21), ("G", 0x22)]);
+
+    push(&mut v, "Shift", 0x2A, 0.0, 2.0, 1.5, 1.0);
+    push(&mut v, "X", 0x2D, 1.5, 2.0, 1.0, 1.0);
+
+    push(&mut v, "Ctrl", 0x1D, 0.0, 3.0, 1.25, 1.0);
+    push(&mut v, "Alt", 0x38, 1.25, 3.0, 1.25, 1.0);
+    push(&mut v, "Space", 0x39, 2.5, 3.0, 4.25, 1.0);
+
+    // Setas em "T" invertido
+    push(&mut v, "Up", 0x48 | EXT, 9.0, 2.0, 1.0, 1.0);
+    push(&mut v, "Left", 0x4B | EXT, 8.0, 3.0, 1.0, 1.0);
+    push(&mut v, "Down", 0x50 | EXT, 9.0, 3.0, 1.0, 1.0);
+    push(&mut v, "Right", 0x4D | EXT, 10.0, 3.0, 1.0, 1.0);
+
+    // Mouse: botão esquerdo, roda (cima/baixo), botão direito
+    push(&mut v, "L", MOUSE_BASE, 12.0, 0.0, 1.0, 1.5);
+    push(&mut v, "^", WHEEL_UP, 13.0, 0.0, 0.5, 0.75);
+    push(&mut v, "v", WHEEL_DOWN, 13.0, 0.75, 0.5, 0.75);
+    push(&mut v, "R", MOUSE_BASE + 1, 13.5, 0.0, 1.0, 1.5);
+
+    Layout { name: "Jogos".into(), pitch: 48.0, gap: 4.0, margin: 8.0, keys: v }
 }

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use crate::layout::{self, Layout};
 use crate::theme::Theme;
 
 pub const TITLE: &str = "kbview - Propriedades";
@@ -16,12 +17,14 @@ enum Tab {
     Colors,
     Look,
     Position,
+    Layout,
 }
 
 struct App {
     theme: Theme,
     saved: Theme,
     fonts: Vec<String>,
+    layouts: Vec<String>,
     filter: String,
     tab: Tab,
     dirty_since: Option<Instant>,
@@ -30,6 +33,7 @@ struct App {
 
 impl App {
     fn new() -> Self {
+        layout::ensure_defaults();
         let theme = Theme::load().unwrap_or_default();
 
         // Famílias de fontes instaladas no sistema
@@ -45,6 +49,7 @@ impl App {
             saved: theme.clone(),
             theme,
             fonts: set.into_iter().collect(),
+            layouts: Layout::list(),
             filter: String::new(),
             tab: Tab::Font,
             dirty_since: None,
@@ -68,6 +73,7 @@ impl eframe::App for App {
                 ui.selectable_value(&mut self.tab, Tab::Colors, "Cores");
                 ui.selectable_value(&mut self.tab, Tab::Look, "Aparência");
                 ui.selectable_value(&mut self.tab, Tab::Position, "Posição");
+                ui.selectable_value(&mut self.tab, Tab::Layout, "Layout");
             });
         });
 
@@ -160,6 +166,37 @@ impl eframe::App for App {
                     ui.add(egui::DragValue::new(&mut self.theme.pos_y).speed(1.0));
                 });
                 ui.small("Pixels a partir do canto superior esquerdo da tela principal.");
+            }
+            Tab::Layout => {
+                ui.heading("Layout");
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    ui.label("Layout ativo:");
+                    egui::ComboBox::from_id_source("layout")
+                        .width(240.0)
+                        .selected_text(self.theme.layout.clone())
+                        .show_ui(ui, |ui| {
+                            for name in &self.layouts {
+                                if ui.selectable_label(self.theme.layout == *name, name).clicked() {
+                                    self.theme.layout = name.clone();
+                                }
+                            }
+                        });
+                    if ui.button("Atualizar lista").clicked() {
+                        self.layouts = Layout::list();
+                    }
+                });
+
+                ui.add_space(8.0);
+                if ui.button("Abrir pasta de layouts").clicked() {
+                    let _ = std::process::Command::new("explorer").arg(Layout::dir()).spawn();
+                }
+                ui.small(format!("Pasta: {}", Layout::dir().display()));
+                ui.add_space(6.0);
+                ui.small("Cada layout é um arquivo .json. Para criar o seu, copie um existente,");
+                ui.small("renomeie e edite; clique em \"Atualizar lista\" para ele aparecer aqui.");
+                ui.small("Editar o arquivo do layout ativo atualiza o overlay na hora.");
             }
         });
 
