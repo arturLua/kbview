@@ -14,7 +14,7 @@ pub const WHEEL_UP: u16 = MOUSE_BASE + 5;
 pub const WHEEL_DOWN: u16 = MOUSE_BASE + 6;
 
 /// A ordem tem que casar com os índices de botões em input.rs (left, right, middle, x1, x2).
-const MOUSE_NAMES: [&str; 7] = ["left", "right", "middle", "x1", "x2", "wheel_up", "wheel_down"];
+pub const MOUSE_NAMES: [&str; 7] = ["left", "right", "middle", "x1", "x2", "wheel_up", "wheel_down"];
 
 fn one() -> f32 {
     1.0
@@ -64,7 +64,7 @@ fn ser_scancode<S: Serializer>(v: &Option<u16>, s: S) -> Result<S::Ok, S::Error>
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct KeyDef {
     pub label: String,
     #[serde(
@@ -86,7 +86,7 @@ pub struct KeyDef {
     pub h: f32,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Layout {
     #[serde(default)]
     pub name: String,
@@ -149,6 +149,19 @@ impl Layout {
         }
         let s = std::fs::read_to_string(Self::path_of(name)).map_err(|e| e.to_string())?;
         serde_json::from_str(&s).map_err(|e| e.to_string())
+    }
+
+    /// Grava o layout em `layouts\<name>.json` (arquivo temporário + rename, para o overlay
+    /// nunca ler um JSON pela metade).
+    pub fn save(&self, name: &str) -> Result<(), String> {
+        if name.is_empty() || name.contains(|c| c == '/' || c == '\\' || c == ':') {
+            return Err(format!("nome de layout inválido: '{name}'"));
+        }
+        let _ = std::fs::create_dir_all(Self::dir());
+        let path = Self::path_of(name);
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, self.to_json_string()).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
     }
 
     /// Converte para teclas em pixels e calcula o tamanho do canvas.
@@ -367,4 +380,45 @@ pub fn jogos() -> Layout {
     push(&mut v, "R", MOUSE_BASE + 1, 13.5, 0.0, 1.0, 1.5);
 
     Layout { name: "Jogos".into(), pitch: 48.0, gap: 4.0, margin: 8.0, keys: v }
+}
+
+/// Teclas que o editor oferece para escolher: (rótulo, scancode, estendida).
+/// Vem dos layouts embutidos + teclado numérico e algumas extras.
+pub fn key_catalog() -> Vec<(String, u16, bool)> {
+    let mut v: Vec<(String, u16, bool)> = abnt2()
+        .keys
+        .iter()
+        .filter_map(|k| k.scancode.map(|sc| (k.label.clone(), sc, k.extended)))
+        .collect();
+
+    let extra: &[(&str, u16, bool)] = &[
+        ("Num0", 0x52, false),
+        ("Num1", 0x4F, false),
+        ("Num2", 0x50, false),
+        ("Num3", 0x51, false),
+        ("Num4", 0x4B, false),
+        ("Num5", 0x4C, false),
+        ("Num6", 0x4D, false),
+        ("Num7", 0x47, false),
+        ("Num8", 0x48, false),
+        ("Num9", 0x49, false),
+        ("Num.", 0x53, false),
+        ("Num,", 0x7E, false), // tecla extra do numpad ABNT2
+        ("NumLock", 0x45, false),
+        ("Num/", 0x35, true),
+        ("Num*", 0x37, false),
+        ("Num-", 0x4A, false),
+        ("Num+", 0x4E, false),
+        ("NumEnter", 0x1C, true),
+        ("ScrLk", 0x46, false),
+        ("PrtSc", 0x37, true),
+    ];
+    for (l, sc, ext) in extra {
+        v.push((l.to_string(), *sc, *ext));
+    }
+
+    // Sem duplicatas (mesmo scancode + estendida): fica a primeira
+    let mut seen = std::collections::HashSet::new();
+    v.retain(|(_, sc, ext)| seen.insert((*sc, *ext)));
+    v
 }

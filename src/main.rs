@@ -32,6 +32,7 @@ macro_rules! vlog {
 mod config_ui;
 mod input;
 mod layout;
+mod layout_editor;
 mod overlay;
 mod theme;
 mod tray;

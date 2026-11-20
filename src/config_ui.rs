@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::layout::{self, Layout};
+use crate::layout_editor::Editor;
 use crate::theme::Theme;
 
 pub const TITLE: &str = "kbview - Propriedades";
@@ -25,6 +26,7 @@ struct App {
     saved: Theme,
     fonts: Vec<String>,
     layouts: Vec<String>,
+    editor: Editor,
     filter: String,
     tab: Tab,
     dirty_since: Option<Instant>,
@@ -50,6 +52,7 @@ impl App {
             theme,
             fonts: set.into_iter().collect(),
             layouts: Layout::list(),
+            editor: Editor::new(),
             filter: String::new(),
             tab: Tab::Font,
             dirty_since: None,
@@ -168,35 +171,7 @@ impl eframe::App for App {
                 ui.small("Pixels a partir do canto superior esquerdo da tela principal.");
             }
             Tab::Layout => {
-                ui.heading("Layout");
-                ui.add_space(6.0);
-
-                ui.horizontal(|ui| {
-                    ui.label("Layout ativo:");
-                    egui::ComboBox::from_id_source("layout")
-                        .width(240.0)
-                        .selected_text(self.theme.layout.clone())
-                        .show_ui(ui, |ui| {
-                            for name in &self.layouts {
-                                if ui.selectable_label(self.theme.layout == *name, name).clicked() {
-                                    self.theme.layout = name.clone();
-                                }
-                            }
-                        });
-                    if ui.button("Atualizar lista").clicked() {
-                        self.layouts = Layout::list();
-                    }
-                });
-
-                ui.add_space(8.0);
-                if ui.button("Abrir pasta de layouts").clicked() {
-                    let _ = std::process::Command::new("explorer").arg(Layout::dir()).spawn();
-                }
-                ui.small(format!("Pasta: {}", Layout::dir().display()));
-                ui.add_space(6.0);
-                ui.small("Cada layout é um arquivo .json. Para criar o seu, copie um existente,");
-                ui.small("renomeie e edite; clique em \"Atualizar lista\" para ele aparecer aqui.");
-                ui.small("Editar o arquivo do layout ativo atualiza o overlay na hora.");
+                self.editor.ui(ui, &mut self.theme, &mut self.status, &mut self.layouts);
             }
         });
 
@@ -220,7 +195,7 @@ impl eframe::App for App {
 pub fn run() -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([500.0, 380.0])
+            .with_inner_size([900.0, 700.0])
             .with_title(TITLE),
         ..Default::default()
     };
