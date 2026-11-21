@@ -373,7 +373,7 @@ impl Editor {
         // Área real do overlay (tudo fora dela não aparece)
         let overlay_rect = Rect::from_min_size(origin, content);
         painter.rect_filled(overlay_rect, Rounding::same(6.0), Color32::from_gray(34));
-        painter.rect_stroke(overlay_rect, Rounding::same(6.0), Stroke::new(1.0, Color32::from_gray(90)));
+        painter.rect_stroke(overlay_rect, Rounding::same(6.0), Stroke::new(1.0_f32, Color32::from_gray(90)));
 
         let font = FontId::proportional((14.0 * zoom).clamp(8.0, 22.0));
         for (i, k) in layout.keys.iter().enumerate() {
@@ -396,7 +396,7 @@ impl Editor {
                 Color32::from_gray(235),
             );
             if self.selected == Some(i) {
-                painter.rect_stroke(r, rounding, Stroke::new(2.0, Color32::from_rgb(0, 170, 255)));
+                painter.rect_stroke(r, rounding, Stroke::new(2.0_f32, Color32::from_rgb(0, 170, 255)));
                 painter.rect_filled(handle_of(r), 2.0, Color32::from_rgb(0, 170, 255));
             }
         }

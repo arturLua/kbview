@@ -21,7 +21,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, UpdateLayeredWindow, GWL_EXSTYLE,
-    HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_LAYERED,
+    HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
@@ -303,6 +303,18 @@ impl Overlay {
             DeleteObject(self.bmp); // o bitmap antigo já foi desselecionado
             self.bmp = bmp;
             self.bits = bits as *mut u8;
+
+            // Redimensiona a JANELA de verdade, mantendo a posição. O UpdateLayeredWindow não
+            // faz a janela crescer, e sem isso o layout maior era cortado no tamanho do anterior.
+            SetWindowPos(
+                self.hwnd,
+                0,
+                0,
+                0,
+                w as i32,
+                h as i32,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
         }
     }
 
