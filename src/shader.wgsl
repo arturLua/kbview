@@ -6,9 +6,11 @@ struct Globals {
 
 struct VsIn {
     @builtin(vertex_index) vi: u32,
-    @location(0) rect: vec4<f32>,   // x, y, w, h em pixels
-    @location(1) color: vec4<f32>,  // RGBA (não premultiplicado)
+    @location(0) rect: vec4<f32>,          // x, y, w, h em pixels
+    @location(1) color: vec4<f32>,         // preenchimento RGBA (não premultiplicado)
     @location(2) radius: f32,
+    @location(3) border_color: vec4<f32>,  // borda RGBA (não premultiplicado)
+    @location(4) border_w: f32,            // espessura em pixels (0 = sem borda)
 };
 
 struct VsOut {
@@ -17,6 +19,8 @@ struct VsOut {
     @location(1) hsize: vec2<f32>,
     @location(2) color: vec4<f32>,
     @location(3) radius: f32,
+    @location(4) border_color: vec4<f32>,
+    @location(5) border_w: f32,
 };
 
 @vertex
@@ -35,6 +39,8 @@ fn vs_main(v: VsIn) -> VsOut {
     o.hsize = v.rect.zw * 0.5;
     o.color = v.color;
     o.radius = v.radius;
+    o.border_color = v.border_color;
+    o.border_w = v.border_w;
     return o;
 }
 
@@ -45,8 +51,17 @@ fn sd_round_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
 
 @fragment
 fn fs_main(f: VsOut) -> @location(0) vec4<f32> {
-    let d = sd_round_box(f.local, f.hsize, f.radius);
-    let cover = clamp(0.5 - d, 0.0, 1.0);   // anti-aliasing da borda
-    let a = f.color.a * cover;
-    return vec4<f32>(f.color.rgb * a, a);   // saída premultiplicada
+    let d = sd_round_box(f.local, f.hsize, f.radius);   // < 0 dentro da tecla
+    let cover = clamp(0.5 - d, 0.0, 1.0);               // anti-aliasing da borda externa
+
+    // Faixa da borda: de d = -border_w até d = 0 (cresce para DENTRO, sem mudar o tamanho)
+    var m = 0.0;
+    if (f.border_w > 0.0) {
+        m = clamp(0.5 + d + f.border_w, 0.0, 1.0);
+    }
+
+    // Mistura em espaço premultiplicado: preenchimento -> borda
+    let fill_pm = vec4<f32>(f.color.rgb * f.color.a, f.color.a);
+    let border_pm = vec4<f32>(f.border_color.rgb * f.border_color.a, f.border_color.a);
+    return mix(fill_pm, border_pm, m) * cover;
 }

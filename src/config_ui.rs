@@ -152,12 +152,21 @@ impl eframe::App for App {
                 color_row(ui, "Tecla pressionada", &mut self.theme.key_down);
                 color_row(ui, "Texto da tecla solta", &mut self.theme.text_up);
                 color_row(ui, "Texto da tecla pressionada", &mut self.theme.text_down);
+                ui.add_space(6.0);
+                color_row(ui, "Borda da tecla solta", &mut self.theme.border_up);
+                color_row(ui, "Borda da tecla pressionada", &mut self.theme.border_down);
+                ui.small("A borda só aparece se a espessura (aba Aparência) for maior que 0.");
             }
             Tab::Look => {
                 ui.heading("Aparência");
                 ui.add_space(6.0);
                 ui.add(egui::Slider::new(&mut self.theme.corner_radius, 0.0..=22.0).text("Raio dos cantos"));
                 ui.add(egui::Slider::new(&mut self.theme.fade_ms, 0.0..=500.0).text("Duração do fade (ms)"));
+                ui.add(
+                    egui::Slider::new(&mut self.theme.border_width, 0.0_f32..=8.0_f32)
+                        .step_by(0.5)
+                        .text("Espessura da borda (px, 0 = sem borda)"),
+                );
             }
             Tab::Position => {
                 ui.heading("Posição do overlay");

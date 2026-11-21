@@ -21,10 +21,13 @@ pub struct Theme {
     pub key_down: [f32; 4],
     pub text_up: [f32; 4],
     pub text_down: [f32; 4],
+    pub border_up: [f32; 4],
+    pub border_down: [f32; 4],
 
     // Aparência
     pub corner_radius: f32,
     pub fade_ms: f32,
+    pub border_width: f32, // espessura da borda em pixels (0 = sem borda)
 
     // Posição do overlay (pixels físicos, canto superior esquerdo)
     pub pos_x: i32,
@@ -46,8 +49,11 @@ impl Default for Theme {
             key_down: [0.00, 0.67, 1.00, 0.95],
             text_up: [0.80, 0.80, 0.85, 1.00],
             text_down: [1.00, 1.00, 1.00, 1.00],
+            border_up: [0.45, 0.45, 0.52, 1.00],
+            border_down: [0.70, 0.90, 1.00, 1.00],
             corner_radius: 8.0,
             fade_ms: 80.0,
+            border_width: 0.0,
             pos_x: 100,
             pos_y: 100,
             layout: "abnt2-completo".to_string(),

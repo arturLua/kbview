@@ -384,6 +384,8 @@ fn main() {
                                 rect: [0.0, 0.0, rl.width as f32, rl.height as f32],
                                 color: theme.background,
                                 radius: 14.0,
+                                border_color: [0.0; 4],
+                                border_width: 0.0,
                             });
                         }
 
@@ -404,6 +406,8 @@ fn main() {
                                 rect: k.rect,
                                 color: lerp4(theme.key_up, theme.key_down, *l),
                                 radius: theme.corner_radius,
+                                border_color: lerp4(theme.border_up, theme.border_down, *l),
+                                border_width: theme.border_width,
                             });
                         }
 
