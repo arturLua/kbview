@@ -36,6 +36,7 @@ mod layout_editor;
 mod overlay;
 mod theme;
 mod tray;
+mod ui_style;
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
