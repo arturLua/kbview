@@ -28,6 +28,7 @@ struct App {
     fonts: Vec<String>,
     layouts: Vec<String>,
     editor: Editor,
+    preview_bg: u8,
     filter: String,
     tab: Tab,
     dirty_since: Option<Instant>,
@@ -54,6 +55,7 @@ impl App {
             fonts: set.into_iter().collect(),
             layouts: Layout::list(),
             editor: Editor::new(),
+            preview_bg: 0,
             filter: String::new(),
             tab: Tab::Font,
             dirty_since: None,
@@ -152,7 +154,10 @@ impl App {
     fn page_colors(&mut self, ui: &mut egui::Ui) {
         st::page_header(ui, "Cores", "Cores das teclas, do texto, das bordas e do fundo do overlay.");
 
-        st::card(ui, "Pré-visualização", |ui| st::key_preview(ui, &self.theme));
+        st::card(ui, "Pré-visualização", |ui| {
+            st::backdrop_picker(ui, &mut self.preview_bg);
+            st::key_preview(ui, &self.theme, self.preview_bg);
+        });
 
         st::card(ui, "Teclas e texto", |ui| {
             egui::Grid::new("colors_keys_grid")
@@ -193,7 +198,10 @@ impl App {
     fn page_look(&mut self, ui: &mut egui::Ui) {
         st::page_header(ui, "Aparência", "Formato das teclas e animação.");
 
-        st::card(ui, "Pré-visualização", |ui| st::key_preview(ui, &self.theme));
+        st::card(ui, "Pré-visualização", |ui| {
+            st::backdrop_picker(ui, &mut self.preview_bg);
+            st::key_preview(ui, &self.theme, self.preview_bg);
+        });
 
         st::card(ui, "Formato", |ui| {
             egui::Grid::new("look_shape_grid")

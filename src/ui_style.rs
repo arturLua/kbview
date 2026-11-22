@@ -49,38 +49,38 @@ pub fn apply(ctx: &egui::Context) {
     v.window_fill = SURFACE;
     v.extreme_bg_color = Color32::from_rgb(15, 17, 21); // fundo de campos de texto
     v.faint_bg_color = SURFACE;
-    v.window_stroke = Stroke::new(1.0, BORDER);
+    v.window_stroke = Stroke::new(1.0_f32, BORDER);
     v.window_rounding = Rounding::same(12.0);
     v.menu_rounding = Rounding::same(10.0);
     v.selection.bg_fill = Color32::from_rgb(0, 110, 175);
-    v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+    v.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
 
     v.widgets.noninteractive.bg_fill = SURFACE;
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
     v.widgets.noninteractive.rounding = r;
 
     v.widgets.inactive.bg_fill = Color32::from_rgb(52, 57, 70); // trilho dos sliders
     v.widgets.inactive.weak_bg_fill = SURFACE_HI; // fundo de botões
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
     v.widgets.inactive.rounding = r;
 
     v.widgets.hovered.bg_fill = Color32::from_rgb(62, 68, 84);
     v.widgets.hovered.weak_bg_fill = Color32::from_rgb(46, 51, 64);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(70, 130, 170));
-    v.widgets.hovered.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(70, 130, 170));
+    v.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
     v.widgets.hovered.rounding = r;
 
     v.widgets.active.bg_fill = Color32::from_rgb(72, 80, 98);
     v.widgets.active.weak_bg_fill = Color32::from_rgb(54, 60, 76);
-    v.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
-    v.widgets.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+    v.widgets.active.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
     v.widgets.active.rounding = r;
 
     v.widgets.open.bg_fill = SURFACE_HI;
     v.widgets.open.weak_bg_fill = SURFACE_HI;
-    v.widgets.open.bg_stroke = Stroke::new(1.0, ACCENT);
+    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, ACCENT);
     v.widgets.open.rounding = r;
 
     style.visuals = v;
@@ -104,7 +104,7 @@ pub fn page_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {
 pub fn card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::none()
         .fill(SURFACE)
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(1.0_f32, BORDER))
         .rounding(Rounding::same(12.0))
         .inner_margin(Margin::same(18.0))
         .show(ui, |ui| {
@@ -143,10 +143,79 @@ fn hex_text(c: &[f32; 4]) -> String {
 pub fn color_row(ui: &mut egui::Ui, label: &str, hint: Option<&str>, c: &mut [f32; 4]) {
     setting_label(ui, label, hint);
     ui.horizontal(|ui| {
-        ui.color_edit_button_rgba_unmultiplied(c);
+        color_swatch(ui, egui::Id::new(("swatch", label)), c);
         ui.label(RichText::new(hex_text(c)).monospace().color(TEXT_DIM));
     });
     ui.end_row();
+}
+
+fn to_u8(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Amostra de cor: a cor INTEIRA (com a opacidade real) sobre um xadrez sutil. Ao clicar abre o
+/// seletor. O tema guarda valores sRGB "crus" (os mesmos que o overlay escreve), então a amostra
+/// usa a mesma conta do overlay e o seletor converte de/para Color32 do jeito que o egui espera.
+fn color_swatch(ui: &mut egui::Ui, id: egui::Id, c: &mut [f32; 4]) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(58.0, 28.0), Sense::click());
+    let p = ui.painter_at(rect);
+    let rounding = Rounding::same(5.0);
+
+    p.rect_filled(rect, rounding, Color32::from_gray(52));
+    let sq = 7.0_f32;
+    let cols = (rect.width() / sq).ceil() as i32;
+    let rows = (rect.height() / sq).ceil() as i32;
+    for r in 0..rows {
+        for cc in 0..cols {
+            if (r + cc) % 2 == 1 {
+                let min = pos2(rect.min.x + cc as f32 * sq, rect.min.y + r as f32 * sq);
+                p.rect_filled(Rect::from_min_size(min, vec2(sq, sq)), Rounding::ZERO, Color32::from_gray(70));
+            }
+        }
+    }
+    p.rect_filled(rect, rounding, col(*c));
+    let edge = if resp.hovered() { ACCENT } else { Color32::from_gray(90) };
+    p.rect_stroke(rect, rounding, Stroke::new(1.0_f32, edge));
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let popup_id = id.with("popup");
+    if resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup_id));
+    }
+    egui::popup::popup_below_widget(ui, popup_id, &resp, |ui| {
+        ui.set_min_width(250.0);
+
+        // Guardamos o Color32 entre frames: recriá-lo a cada frame faz o seletor perder o
+        // matiz ao arrastar para branco/preto.
+        let state_id = id.with("c32");
+        let from_floats =
+            |v: [f32; 4]| Color32::from_rgba_unmultiplied(to_u8(v[0]), to_u8(v[1]), to_u8(v[2]), to_u8(v[3]));
+        let (mut c32, last): (Color32, [f32; 4]) = ui
+            .data_mut(|d| d.get_temp(state_id))
+            .unwrap_or_else(|| (from_floats(*c), *c));
+        if last != *c {
+            c32 = from_floats(*c); // mudou por fora (ex.: "Restaurar padrão")
+        }
+
+        if egui::color_picker::color_picker_color32(ui, &mut c32, egui::color_picker::Alpha::OnlyBlend) {
+            let [r, g, b, a] = c32.to_srgba_unmultiplied();
+            *c = [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a as f32 / 255.0];
+        }
+        ui.data_mut(|d| d.insert_temp(state_id, (c32, *c)));
+    });
+}
+
+/// Escolha do fundo da pré-visualização (a aparência real depende do que está atrás do overlay).
+pub fn backdrop_picker(ui: &mut egui::Ui, backdrop: &mut u8) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Fundo da prévia:").small().color(TEXT_DIM));
+        for (v, name) in [(0_u8, "Xadrez"), (1_u8, "Escuro"), (2_u8, "Claro")] {
+            ui.selectable_value(&mut *backdrop, v, name);
+        }
+    });
+    ui.add_space(4.0);
 }
 
 /// Item da navegação lateral: barra de destaque quando selecionado, hover suave.
@@ -185,9 +254,13 @@ pub fn nav_item(ui: &mut egui::Ui, selected: bool, text: &str) -> bool {
     resp.clicked()
 }
 
+/// Converte uma cor do tema para o Color32 do egui fazendo a MESMA conta do overlay:
+/// rgb * alpha direto nos valores sRGB (o `from_rgba_unmultiplied` do egui multiplica em
+/// espaço linear, o que deixava as cores semitransparentes mais claras que no overlay).
 fn col(c: [f32; 4]) -> Color32 {
-    let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    Color32::from_rgba_unmultiplied(b(c[0]), b(c[1]), b(c[2]), b(c[3]))
+    let a = c[3].clamp(0.0, 1.0);
+    let pm = |v: f32| (v.clamp(0.0, 1.0) * a * 255.0).round() as u8;
+    Color32::from_rgba_premultiplied(pm(c[0]), pm(c[1]), pm(c[2]), (a * 255.0).round() as u8)
 }
 
 fn draw_key(
@@ -204,14 +277,17 @@ fn draw_key(
     let radius = t.corner_radius.clamp(0.0, key / 2.0);
     let bw = t.border_width.clamp(0.0, key / 2.0);
 
-    p.rect_filled(r, Rounding::same(radius), col(fill));
     if bw > 0.0 {
-        // A borda cresce para dentro, como no overlay
+        // No overlay a borda SUBSTITUI o preenchimento na faixa externa (não fica por cima dele).
+        // Aqui: anel da borda + miolo do preenchimento, sem sobreposição.
         p.rect_stroke(
             r.shrink(bw / 2.0),
             Rounding::same((radius - bw / 2.0).max(0.0)),
             Stroke::new(bw, col(border)),
         );
+        p.rect_filled(r.shrink(bw), Rounding::same((radius - bw).max(0.0)), col(fill));
+    } else {
+        p.rect_filled(r, Rounding::same(radius), col(fill));
     }
     p.text(center, Align2::CENTER_CENTER, "A", FontId::proportional(22.0), col(text));
     p.text(
@@ -224,20 +300,34 @@ fn draw_key(
 }
 
 /// Pré-visualização das teclas com o tema atual, sobre um xadrez (mostra a transparência).
-pub fn key_preview(ui: &mut egui::Ui, t: &Theme) {
+pub fn key_preview(ui: &mut egui::Ui, t: &Theme, backdrop: u8) {
     let size = vec2(ui.available_width(), 132.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter_at(rect);
 
-    p.rect_filled(rect, Rounding::ZERO, Color32::from_gray(54));
-    let sq = 10.0_f32;
-    let cols = (rect.width() / sq).ceil() as i32;
-    let rows = (rect.height() / sq).ceil() as i32;
-    for r in 0..rows {
-        for c in 0..cols {
-            if (r + c) % 2 == 1 {
-                let min = pos2(rect.min.x + c as f32 * sq, rect.min.y + r as f32 * sq);
-                p.rect_filled(Rect::from_min_size(min, vec2(sq, sq)), Rounding::ZERO, Color32::from_gray(66));
+    match backdrop {
+        1 => {
+            p.rect_filled(rect, Rounding::ZERO, Color32::from_rgb(18, 18, 20));
+        }
+        2 => {
+            p.rect_filled(rect, Rounding::ZERO, Color32::from_rgb(226, 226, 232));
+        }
+        _ => {
+            p.rect_filled(rect, Rounding::ZERO, Color32::from_gray(54));
+            let sq = 10.0_f32;
+            let cols = (rect.width() / sq).ceil() as i32;
+            let rows = (rect.height() / sq).ceil() as i32;
+            for r in 0..rows {
+                for c in 0..cols {
+                    if (r + c) % 2 == 1 {
+                        let min = pos2(rect.min.x + c as f32 * sq, rect.min.y + r as f32 * sq);
+                        p.rect_filled(
+                            Rect::from_min_size(min, vec2(sq, sq)),
+                            Rounding::ZERO,
+                            Color32::from_gray(66),
+                        );
+                    }
+                }
             }
         }
     }
