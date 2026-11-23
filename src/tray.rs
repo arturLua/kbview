@@ -12,7 +12,7 @@ use winit::event_loop::EventLoopProxy;
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, PostMessageW, SetForegroundWindow,
-    TrackPopupMenu, MF_SEPARATOR, MF_STRING, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
+    TrackPopupMenu, MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
 };
 
 use crate::input::InputEvent;
@@ -21,11 +21,16 @@ use crate::input::InputEvent;
 pub struct Tray {
     _icon: TrayIcon,
     lock_item: MenuItem,
+    top_item: MenuItem,
 }
 
 impl Tray {
     pub fn set_locked(&self, locked: bool) {
         self.lock_item.set_text(lock_text(locked));
+    }
+
+    pub fn set_topmost(&self, on: bool) {
+        self.top_item.set_text(top_text(on));
     }
 }
 
@@ -34,6 +39,14 @@ fn lock_text(locked: bool) -> &'static str {
         "Destravar posição (permitir mover)"
     } else {
         "Travar posição (clicar através)"
+    }
+}
+
+fn top_text(on: bool) -> &'static str {
+    if on {
+        "Desativar 'sempre no topo'"
+    } else {
+        "Ativar 'sempre no topo'"
     }
 }
 
@@ -63,15 +76,21 @@ fn make_icon() -> Result<Icon, String> {
 
 /// Cria o ícone. Precisa ser chamado na thread principal (a do loop do winit) e o
 /// `Tray` retornado deve ficar vivo enquanto o app roda.
-pub fn create(proxy: EventLoopProxy<InputEvent>, locked: bool) -> Result<Tray, String> {
+pub fn create(proxy: EventLoopProxy<InputEvent>, locked: bool, topmost: bool) -> Result<Tray, String> {
     let menu = Menu::new();
     let editor = MenuItem::new("Editar layout...", true, None);
     let props = MenuItem::new("Propriedades...", true, None);
     let lock = MenuItem::new(lock_text(locked), true, None);
+    let top = MenuItem::new(top_text(topmost), true, None);
+    let back = MenuItem::new("Enviar para trás das outras janelas", true, None);
+    let front = MenuItem::new("Trazer para a frente", true, None);
     let quit = MenuItem::new("Sair", true, None);
     menu.append(&editor).map_err(|e| e.to_string())?;
     menu.append(&props).map_err(|e| e.to_string())?;
     menu.append(&PredefinedMenuItem::separator()).map_err(|e| e.to_string())?;
+    menu.append(&top).map_err(|e| e.to_string())?;
+    menu.append(&back).map_err(|e| e.to_string())?;
+    menu.append(&front).map_err(|e| e.to_string())?;
     menu.append(&lock).map_err(|e| e.to_string())?;
     menu.append(&PredefinedMenuItem::separator()).map_err(|e| e.to_string())?;
     menu.append(&quit).map_err(|e| e.to_string())?;
@@ -79,6 +98,9 @@ pub fn create(proxy: EventLoopProxy<InputEvent>, locked: bool) -> Result<Tray, S
     let map = vec![
         (editor.id().clone(), InputEvent::OpenEditor),
         (props.id().clone(), InputEvent::OpenSettings),
+        (top.id().clone(), InputEvent::ToggleTopmost),
+        (back.id().clone(), InputEvent::SendBack),
+        (front.id().clone(), InputEvent::BringFront),
         (lock.id().clone(), InputEvent::ToggleLock),
         (quit.id().clone(), InputEvent::Quit),
     ];
@@ -99,7 +121,7 @@ pub fn create(proxy: EventLoopProxy<InputEvent>, locked: bool) -> Result<Tray, S
         .build()
         .map_err(|e| e.to_string())?;
 
-    Ok(Tray { _icon: icon, lock_item: lock })
+    Ok(Tray { _icon: icon, lock_item: lock, top_item: top })
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -108,7 +130,7 @@ fn wide(s: &str) -> Vec<u16> {
 
 /// Menu de contexto do overlay (botão direito sobre a janela destravada), em Win32 puro.
 /// Bloqueia até o usuário escolher ou dispensar e devolve o evento correspondente.
-pub fn context_menu(hwnd: isize) -> Option<InputEvent> {
+pub fn context_menu(hwnd: isize, topmost: bool) -> Option<InputEvent> {
     unsafe {
         let menu = CreatePopupMenu();
         if menu == 0 {
@@ -121,6 +143,10 @@ pub fn context_menu(hwnd: isize) -> Option<InputEvent> {
         add(1, "Editar layout...");
         add(2, "Propriedades...");
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        add(5, top_text(topmost));
+        // "Enviar para trás" não faz sentido enquanto a janela é sempre-no-topo
+        let back = wide("Enviar para trás das outras janelas");
+        AppendMenuW(menu, if topmost { MF_STRING | MF_GRAYED } else { MF_STRING }, 6, back.as_ptr());
         add(3, "Travar posição (clicar através)");
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         add(4, "Sair");
@@ -137,6 +163,8 @@ pub fn context_menu(hwnd: isize) -> Option<InputEvent> {
             1 => Some(InputEvent::OpenEditor),
             2 => Some(InputEvent::OpenSettings),
             3 => Some(InputEvent::ToggleLock),
+            5 => Some(InputEvent::ToggleTopmost),
+            6 => Some(InputEvent::SendBack),
             4 => Some(InputEvent::Quit),
             _ => None,
         }

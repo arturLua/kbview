@@ -32,7 +32,6 @@ enum Tab {
     Font,
     Colors,
     Look,
-    Position,
     Layout,
 }
 
@@ -91,7 +90,6 @@ impl App {
                 "font" => Tab::Font,
                 "colors" => Tab::Colors,
                 "look" => Tab::Look,
-                "position" => Tab::Position,
                 _ => self.tab,
             };
         }
@@ -104,6 +102,7 @@ impl App {
                     th.pos_x = t.pos_x;
                     th.pos_y = t.pos_y;
                     th.locked = t.locked;
+                    th.always_on_top = t.always_on_top;
                 }
             }
         }
@@ -288,35 +287,6 @@ impl App {
         });
     }
 
-    fn page_position(&mut self, ui: &mut egui::Ui) {
-        st::page_header(ui, "Posição", "Onde o overlay aparece na tela.");
-
-        st::card(ui, "Posição do overlay", |ui| {
-            egui::Grid::new("position_grid")
-                .num_columns(2)
-                .spacing([24.0_f32, 14.0_f32])
-                .min_col_width(170.0)
-                .show(ui, |ui| {
-                    st::setting_label(ui, "Horizontal (X)", None);
-                    ui.add(egui::DragValue::new(&mut self.theme.pos_x).speed(1.0).suffix(" px"));
-                    ui.end_row();
-
-                    st::setting_label(ui, "Vertical (Y)", None);
-                    ui.add(egui::DragValue::new(&mut self.theme.pos_y).speed(1.0).suffix(" px"));
-                    ui.end_row();
-
-                    st::setting_label(ui, "Travar posição", Some("Ligado: o overlay ignora o mouse"));
-                    ui.checkbox(&mut self.theme.locked, "Click-through (não arrasta)");
-                    ui.end_row();
-                });
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("Pixels a partir do canto superior esquerdo da tela principal. Destravado, basta arrastar o overlay com o botão esquerdo; o botão direito abre o menu.")
-                    .small()
-                    .color(st::TEXT_DIM),
-            );
-        });
-    }
 }
 
 impl eframe::App for App {
@@ -337,7 +307,10 @@ impl eframe::App for App {
                     ui.label(RichText::new(&self.status).small().color(color));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Restaurar padrão").clicked() {
+                            // Mantém onde a janela está e se está travada
+                            let keep = (self.theme.pos_x, self.theme.pos_y, self.theme.locked, self.theme.always_on_top);
                             self.theme = Theme::default();
+                            (self.theme.pos_x, self.theme.pos_y, self.theme.locked, self.theme.always_on_top) = keep;
                         }
                     });
                 });
@@ -358,7 +331,6 @@ impl eframe::App for App {
                     (Tab::Font, "Fonte"),
                     (Tab::Colors, "Cores"),
                     (Tab::Look, "Aparência"),
-                    (Tab::Position, "Posição"),
                     (Tab::Layout, "Layout"),
                 ] {
                     if st::nav_item(ui, self.tab == tab, name) {
@@ -388,7 +360,6 @@ impl eframe::App for App {
                         Tab::Font => self.page_font(ui),
                         Tab::Colors => self.page_colors(ui),
                         Tab::Look => self.page_look(ui),
-                        Tab::Position => self.page_position(ui),
                         Tab::Layout => {}
                     });
                 }

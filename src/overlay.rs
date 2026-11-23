@@ -21,7 +21,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, UpdateLayeredWindow, GWL_EXSTYLE,
-    HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_LAYERED,
+    HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
@@ -82,6 +82,7 @@ pub struct Overlay {
     loaded_font: Option<(String, String)>, // (caminho do arquivo, família)
     label_items: Vec<(String, [f32; 4])>,
     labels: Vec<Label>,
+    topmost: bool,
 }
 
 impl Overlay {
@@ -248,6 +249,7 @@ impl Overlay {
             loaded_font: None,
             label_items: Vec::new(),
             labels: Vec::new(),
+            topmost: true,
         }
     }
 
@@ -444,8 +446,42 @@ impl Overlay {
         }
     }
 
+    /// "Sempre no topo" ligado/desligado. Desligado, a janela vira normal: quando você clica
+    /// em outra janela, ela passa para trás (e continua visível para o OBS).
+    pub fn set_topmost(&mut self, on: bool) {
+        self.topmost = on;
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                if on { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    /// Manda para baixo de todas as janelas (sem minimizar e sem tirar o foco de ninguém).
+    pub fn send_to_back(&self) {
+        unsafe {
+            SetWindowPos(self.hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+
+    /// Traz para a frente das janelas normais (sem tirar o foco de ninguém).
+    pub fn bring_to_front(&self) {
+        unsafe {
+            SetWindowPos(self.hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+
     /// Reafirma TOPMOST (jogos borderless às vezes "roubam" o topo da pilha Z).
     pub fn keep_topmost(&self) {
+        if !self.topmost {
+            return;
+        }
         unsafe {
             SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }

@@ -35,6 +35,8 @@ pub struct Theme {
     pub pos_y: i32,
     /// true = overlay ignora o mouse (click-through, não arrasta); false = arrastável.
     pub locked: bool,
+    /// true = sempre acima de todas as janelas; false = janela normal (fica atrás ao clicar em outra).
+    pub always_on_top: bool,
 
     // Layout ativo: nome do arquivo em layouts\ (sem .json)
     pub layout: String,
@@ -61,6 +63,7 @@ impl Default for Theme {
             pos_x: 100,
             pos_y: 100,
             locked: false,
+            always_on_top: true,
             layout: "abnt2-completo".to_string(),
         }
     }

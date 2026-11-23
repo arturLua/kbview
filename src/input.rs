@@ -40,6 +40,9 @@ pub enum InputEvent {
     OpenSettings,
     OpenEditor, // abre o painel direto na aba Layout
     ToggleLock, // trava/destrava a posição (click-through)
+    ToggleTopmost, // liga/desliga "sempre no topo"
+    SendBack,   // manda o overlay para trás das outras janelas
+    BringFront, // traz o overlay para a frente (sem tirar o foco)
     Quit,
 }
 

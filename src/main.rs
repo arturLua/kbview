@@ -222,11 +222,12 @@ fn main() {
 
     let mut overlay = Overlay::new(hwnd, rl.width, rl.height);
     overlay.set_click_through(theme.locked);
+    overlay.set_topmost(theme.always_on_top);
     let ctx_proxy = event_loop.create_proxy();
     input::spawn(event_loop.create_proxy());
 
     // Ícone da bandeja (precisa viver até o fim do loop)
-    let tray = match tray::create(event_loop.create_proxy(), theme.locked) {
+    let tray = match tray::create(event_loop.create_proxy(), theme.locked, theme.always_on_top) {
         Ok(t) => Some(t),
         Err(e) => {
             vlog!("[tray] falha ao criar ícone: {e}");
@@ -306,6 +307,19 @@ fn main() {
                 }
                 Event::UserEvent(InputEvent::OpenSettings) => open_settings(&mut settings_child, None),
                 Event::UserEvent(InputEvent::OpenEditor) => open_settings(&mut settings_child, Some("layout")),
+                Event::UserEvent(InputEvent::ToggleTopmost) => {
+                    theme.always_on_top = !theme.always_on_top;
+                    overlay.set_topmost(theme.always_on_top);
+                    if let Some(t) = &tray {
+                        t.set_topmost(theme.always_on_top);
+                    }
+                    let v = theme.always_on_top;
+                    if let Err(e) = Theme::patch_on_disk(|t| t.always_on_top = v) {
+                        vlog!("[tema] erro ao salvar sempre-no-topo: {e}");
+                    }
+                }
+                Event::UserEvent(InputEvent::SendBack) => overlay.send_to_back(),
+                Event::UserEvent(InputEvent::BringFront) => overlay.bring_to_front(),
                 Event::UserEvent(InputEvent::ToggleLock) => {
                     theme.locked = !theme.locked;
                     overlay.set_click_through(theme.locked);
@@ -344,7 +358,7 @@ fn main() {
                         }
                         (MouseButton::Right, ElementState::Released) if !theme.locked => {
                             drag = None;
-                            if let Some(ev) = tray::context_menu(hwnd) {
+                            if let Some(ev) = tray::context_menu(hwnd, theme.always_on_top) {
                                 let _ = ctx_proxy.send_event(ev);
                             }
                         }
@@ -415,6 +429,12 @@ fn main() {
                                             t.set_locked(new_theme.locked);
                                         }
                                         drag = None;
+                                    }
+                                    if new_theme.always_on_top != theme.always_on_top {
+                                        overlay.set_topmost(new_theme.always_on_top);
+                                        if let Some(t) = &tray {
+                                            t.set_topmost(new_theme.always_on_top);
+                                        }
                                     }
                                     if font_changed(&theme, &new_theme) {
                                         overlay.apply_font(&new_theme);
