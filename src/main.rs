@@ -40,14 +40,14 @@ mod ui_style;
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::{Event, WindowEvent};
+use winit::event::{ElementState, Event, MouseButton, WindowEvent};
 use winit::event_loop::{ControlFlow, EventLoopBuilder};
 use winit::window::{WindowBuilder, WindowLevel};
 
-use windows_sys::Win32::Foundation::GetLastError;
+use windows_sys::Win32::Foundation::{GetLastError, POINT};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    FindWindowW, GetCursorPos, SetForegroundWindow, ShowWindow, SW_RESTORE,
 };
 
 use input::InputEvent;
@@ -119,7 +119,10 @@ fn focus_settings() {
 
 /// Abre o painel como processo filho (este mesmo .exe com --config). Se já estiver aberto,
 /// só traz a janela para a frente.
-fn open_settings(child: &mut Option<Child>) {
+fn open_settings(child: &mut Option<Child>, tab: Option<&str>) {
+    if let Some(t) = tab {
+        config_ui::request_tab(t);
+    }
     if let Some(c) = child.as_mut() {
         if matches!(c.try_wait(), Ok(None)) {
             focus_settings();
@@ -211,7 +214,6 @@ fn main() {
         .with_window_level(WindowLevel::AlwaysOnTop)
         .build(&event_loop)
         .expect("falha ao criar janela");
-    let _ = window.set_cursor_hittest(false);
 
     let hwnd = match window.window_handle().expect("window handle").as_raw() {
         RawWindowHandle::Win32(h) => h.hwnd.get(),
@@ -219,10 +221,12 @@ fn main() {
     };
 
     let mut overlay = Overlay::new(hwnd, rl.width, rl.height);
+    overlay.set_click_through(theme.locked);
+    let ctx_proxy = event_loop.create_proxy();
     input::spawn(event_loop.create_proxy());
 
     // Ícone da bandeja (precisa viver até o fim do loop)
-    let tray = match tray::create(event_loop.create_proxy()) {
+    let tray = match tray::create(event_loop.create_proxy(), theme.locked) {
         Ok(t) => Some(t),
         Err(e) => {
             vlog!("[tray] falha ao criar ícone: {e}");
@@ -230,6 +234,9 @@ fn main() {
         }
     };
     let mut settings_child: Option<Child> = None;
+    // Arrasto da janela: (cursor na tela, posição da janela) no começo do arrasto
+    let mut drag: Option<(POINT, PhysicalPosition<i32>)> = None;
+    let mut pos_save_at: Option<Instant> = None; // quando salvar a nova posição no theme.json
 
     let mut down = [false; 0x210];
     let mut level: Vec<f32> = Vec::new();
@@ -297,7 +304,21 @@ fn main() {
                     pending.get_or_insert(Instant::now());
                     vlog!("Scroll   {}", if delta > 0 { "UP" } else { "DOWN" });
                 }
-                Event::UserEvent(InputEvent::OpenSettings) => open_settings(&mut settings_child),
+                Event::UserEvent(InputEvent::OpenSettings) => open_settings(&mut settings_child, None),
+                Event::UserEvent(InputEvent::OpenEditor) => open_settings(&mut settings_child, Some("layout")),
+                Event::UserEvent(InputEvent::ToggleLock) => {
+                    theme.locked = !theme.locked;
+                    overlay.set_click_through(theme.locked);
+                    if let Some(t) = &tray {
+                        t.set_locked(theme.locked);
+                    }
+                    drag = None;
+                    let l = theme.locked;
+                    if let Err(e) = Theme::patch_on_disk(|t| t.locked = l) {
+                        vlog!("[tema] erro ao salvar travamento: {e}");
+                    }
+                    dirty = true;
+                }
                 Event::UserEvent(InputEvent::Quit) => {
                     kill_child(&mut settings_child);
                     elwt.exit();
@@ -306,6 +327,40 @@ fn main() {
                     kill_child(&mut settings_child);
                     elwt.exit();
                 }
+                // ---- Janela destravada: arrastar (esquerdo) e menu de contexto (direito) ----
+                Event::WindowEvent { event: WindowEvent::MouseInput { state, button, .. }, .. } => {
+                    match (button, state) {
+                        (MouseButton::Left, ElementState::Pressed) if !theme.locked => {
+                            let mut pt = POINT { x: 0, y: 0 };
+                            unsafe { GetCursorPos(&mut pt) };
+                            if let Ok(p) = window.outer_position() {
+                                drag = Some((pt, p));
+                            }
+                        }
+                        (MouseButton::Left, ElementState::Released) => {
+                            if drag.take().is_some() {
+                                pos_save_at = Some(Instant::now());
+                            }
+                        }
+                        (MouseButton::Right, ElementState::Released) if !theme.locked => {
+                            drag = None;
+                            if let Some(ev) = tray::context_menu(hwnd) {
+                                let _ = ctx_proxy.send_event(ev);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Event::WindowEvent { event: WindowEvent::CursorMoved { .. }, .. } => {
+                    if let Some((c0, w0)) = drag {
+                        let mut pt = POINT { x: 0, y: 0 };
+                        unsafe { GetCursorPos(&mut pt) };
+                        let (nx, ny) = (w0.x + (pt.x - c0.x), w0.y + (pt.y - c0.y));
+                        window.set_outer_position(PhysicalPosition::new(nx, ny));
+                        theme.pos_x = nx;
+                        theme.pos_y = ny;
+                    }
+                }
 
                 Event::AboutToWait => {
                     let now = Instant::now();
@@ -313,6 +368,20 @@ fn main() {
                     if now >= next_top {
                         overlay.keep_topmost();
                         next_top = now + Duration::from_secs(1);
+                    }
+
+                    // Terminou de arrastar: grava a posição (relendo o arquivo, sem pisar no painel)
+                    if let Some(t0) = pos_save_at {
+                        if drag.is_none() && now.duration_since(t0) >= Duration::from_millis(300) {
+                            pos_save_at = None;
+                            let (x, y) = (theme.pos_x, theme.pos_y);
+                            if let Err(e) = Theme::patch_on_disk(|t| {
+                                t.pos_x = x;
+                                t.pos_y = y;
+                            }) {
+                                vlog!("[tema] erro ao salvar posição: {e}");
+                            }
+                        }
                     }
 
                     // Apaga as teclas de scroll depois do flash
@@ -334,7 +403,19 @@ fn main() {
                         if m != theme_mtime {
                             theme_mtime = m;
                             match Theme::load_from(&theme_path) {
-                                Ok(new_theme) => {
+                                Ok(mut new_theme) => {
+                                    // Durante/logo após um arrasto, a posição local manda
+                                    if drag.is_some() || pos_save_at.is_some() {
+                                        new_theme.pos_x = theme.pos_x;
+                                        new_theme.pos_y = theme.pos_y;
+                                    }
+                                    if new_theme.locked != theme.locked {
+                                        overlay.set_click_through(new_theme.locked);
+                                        if let Some(t) = &tray {
+                                            t.set_locked(new_theme.locked);
+                                        }
+                                        drag = None;
+                                    }
                                     if font_changed(&theme, &new_theme) {
                                         overlay.apply_font(&new_theme);
                                     }
@@ -380,10 +461,19 @@ fn main() {
                         quads.clear();
                         text_colors.clear();
 
-                        if theme.background[3] > 0.001 {
+                        // Destravado e sem fundo: um véu quase invisível (2%) deixa a janela inteira
+                        // "agarrável" (pixels 100% transparentes deixam o mouse passar).
+                        let bg = if theme.background[3] > 0.001 {
+                            Some(theme.background)
+                        } else if !theme.locked {
+                            Some([0.0, 0.0, 0.0, 0.02])
+                        } else {
+                            None
+                        };
+                        if let Some(bg) = bg {
                             quads.push(Quad {
                                 rect: [0.0, 0.0, rl.width as f32, rl.height as f32],
-                                color: theme.background,
+                                color: bg,
                                 radius: [14.0; 4],
                                 border_color: [0.0; 4],
                                 border_width: 0.0,
@@ -441,6 +531,9 @@ fn main() {
                     let mut wake = next_top.min(next_theme_check);
                     for t in wheel_until.iter().flatten() {
                         wake = wake.min(*t);
+                    }
+                    if let Some(t0) = pos_save_at {
+                        wake = wake.min(t0 + Duration::from_millis(300));
                     }
                     elwt.set_control_flow(if dirty {
                         ControlFlow::WaitUntil(now + Duration::from_millis(16))

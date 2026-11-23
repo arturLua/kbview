@@ -2,7 +2,8 @@
 //! (o menu da bandeja faz isso). Edita o theme.json; o overlay recarrega sozinho.
 
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Margin, RichText};
 
@@ -12,6 +13,19 @@ use crate::theme::Theme;
 use crate::ui_style as st;
 
 pub const TITLE: &str = "kbview - Propriedades";
+
+/// Arquivo pelo qual o overlay pede ao painel para abrir numa aba ("layout", "font"...).
+fn tab_file() -> PathBuf {
+    Theme::path().with_file_name("kbview-tab.txt")
+}
+
+pub fn request_tab(name: &str) {
+    let _ = std::fs::write(tab_file(), name);
+}
+
+fn mtime(p: &Path) -> Option<SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
@@ -33,6 +47,8 @@ struct App {
     tab: Tab,
     dirty_since: Option<Instant>,
     status: String,
+    file_mtime: Option<SystemTime>,
+    next_poll: Instant,
 }
 
 impl App {
@@ -60,6 +76,36 @@ impl App {
             tab: Tab::Font,
             dirty_since: None,
             status: format!("Arquivo: {}", Theme::path().display()),
+            file_mtime: mtime(&Theme::path()),
+            next_poll: Instant::now(),
+        }
+    }
+
+    /// Olha (a cada ~0,4 s) se o overlay pediu outra aba ou mudou posição/travamento no
+    /// theme.json (ex.: o usuário arrastou a janela com o painel aberto).
+    fn poll_external(&mut self) {
+        if let Ok(s) = std::fs::read_to_string(tab_file()) {
+            let _ = std::fs::remove_file(tab_file());
+            self.tab = match s.trim() {
+                "layout" => Tab::Layout,
+                "font" => Tab::Font,
+                "colors" => Tab::Colors,
+                "look" => Tab::Look,
+                "position" => Tab::Position,
+                _ => self.tab,
+            };
+        }
+        let m = mtime(&Theme::path());
+        if m != self.file_mtime {
+            self.file_mtime = m;
+            if let Ok(t) = Theme::load() {
+                // Só estes campos: o resto é do painel. Em `saved` também, para não contar como edição.
+                for th in [&mut self.theme, &mut self.saved] {
+                    th.pos_x = t.pos_x;
+                    th.pos_y = t.pos_y;
+                    th.locked = t.locked;
+                }
+            }
         }
     }
 
@@ -258,10 +304,14 @@ impl App {
                     st::setting_label(ui, "Vertical (Y)", None);
                     ui.add(egui::DragValue::new(&mut self.theme.pos_y).speed(1.0).suffix(" px"));
                     ui.end_row();
+
+                    st::setting_label(ui, "Travar posição", Some("Ligado: o overlay ignora o mouse"));
+                    ui.checkbox(&mut self.theme.locked, "Click-through (não arrasta)");
+                    ui.end_row();
                 });
             ui.add_space(4.0);
             ui.label(
-                RichText::new("Pixels a partir do canto superior esquerdo da tela principal.")
+                RichText::new("Pixels a partir do canto superior esquerdo da tela principal. Destravado, basta arrastar o overlay com o botão esquerdo; o botão direito abre o menu.")
                     .small()
                     .color(st::TEXT_DIM),
             );
@@ -271,6 +321,13 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let now = Instant::now();
+        if now >= self.next_poll {
+            self.next_poll = now + Duration::from_millis(400);
+            self.poll_external();
+        }
+        ctx.request_repaint_after(Duration::from_millis(400));
+
         // ---- Barra de status (embaixo) ----
         egui::TopBottomPanel::bottom("status")
             .frame(egui::Frame::none().fill(st::SIDEBAR).inner_margin(Margin::symmetric(18.0, 10.0)))
@@ -346,6 +403,7 @@ impl eframe::App for App {
                     Err(e) => format!("Erro ao salvar: {e}"),
                 };
                 self.saved = self.theme.clone();
+                self.file_mtime = mtime(&Theme::path());
                 self.dirty_since = None;
             } else {
                 ctx.request_repaint_after(Duration::from_millis(100));

@@ -33,6 +33,8 @@ pub struct Theme {
     // Posição do overlay (pixels físicos, canto superior esquerdo)
     pub pos_x: i32,
     pub pos_y: i32,
+    /// true = overlay ignora o mouse (click-through, não arrasta); false = arrastável.
+    pub locked: bool,
 
     // Layout ativo: nome do arquivo em layouts\ (sem .json)
     pub layout: String,
@@ -58,6 +60,7 @@ impl Default for Theme {
             border_width: 0.0,
             pos_x: 100,
             pos_y: 100,
+            locked: false,
             layout: "abnt2-completo".to_string(),
         }
     }
@@ -78,6 +81,14 @@ impl Theme {
 
     pub fn load() -> Result<Theme, String> {
         Self::load_from(&Self::path())
+    }
+
+    /// Relê o arquivo, aplica só a mudança pedida e grava. Usado pelo overlay para salvar
+    /// posição/travamento sem pisar em outras edições feitas pelo painel.
+    pub fn patch_on_disk(f: impl FnOnce(&mut Theme)) -> Result<(), String> {
+        let mut t = Self::load().unwrap_or_default();
+        f(&mut t);
+        t.save()
     }
 
     /// Escrita atômica (arquivo temporário + rename): o overlay nunca lê um JSON pela metade.

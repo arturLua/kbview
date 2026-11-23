@@ -38,6 +38,8 @@ pub enum InputEvent {
     Wheel { delta: i16 },
     /// Enviados pelo menu da bandeja (ver tray.rs)
     OpenSettings,
+    OpenEditor, // abre o painel direto na aba Layout
+    ToggleLock, // trava/destrava a posição (click-through)
     Quit,
 }
 

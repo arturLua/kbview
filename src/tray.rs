@@ -1,13 +1,41 @@
-//! Ícone na bandeja do sistema com menu: "Propriedades..." e "Sair".
-//! Os cliques do menu viram InputEvent::{OpenSettings, Quit} no loop do winit.
+//! Ícone na bandeja do sistema (menu: "Editar layout...", "Propriedades...", travar, "Sair")
+//! e o menu de contexto da própria janela do overlay (botão direito, quando destravada).
+//! Os cliques viram InputEvent::{OpenEditor, OpenSettings, ToggleLock, Quit} no loop do winit.
 
+use std::ptr::null;
 use std::sync::Mutex;
 
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use winit::event_loop::EventLoopProxy;
 
+use windows_sys::Win32::Foundation::POINT;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, PostMessageW, SetForegroundWindow,
+    TrackPopupMenu, MF_SEPARATOR, MF_STRING, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
+};
+
 use crate::input::InputEvent;
+
+/// Mantém o ícone vivo e permite trocar o texto do item de travar/destravar.
+pub struct Tray {
+    _icon: TrayIcon,
+    lock_item: MenuItem,
+}
+
+impl Tray {
+    pub fn set_locked(&self, locked: bool) {
+        self.lock_item.set_text(lock_text(locked));
+    }
+}
+
+fn lock_text(locked: bool) -> &'static str {
+    if locked {
+        "Destravar posição (permitir mover)"
+    } else {
+        "Travar posição (clicar através)"
+    }
+}
 
 /// Distância assinada até um retângulo arredondado (centro cx,cy; meia-largura hx,hy).
 fn sd_round_rect(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
@@ -34,38 +62,83 @@ fn make_icon() -> Result<Icon, String> {
 }
 
 /// Cria o ícone. Precisa ser chamado na thread principal (a do loop do winit) e o
-/// TrayIcon retornado deve ficar vivo enquanto o app roda.
-pub fn create(proxy: EventLoopProxy<InputEvent>) -> Result<TrayIcon, String> {
+/// `Tray` retornado deve ficar vivo enquanto o app roda.
+pub fn create(proxy: EventLoopProxy<InputEvent>, locked: bool) -> Result<Tray, String> {
     let menu = Menu::new();
-    let open = MenuItem::new("Propriedades...", true, None);
+    let editor = MenuItem::new("Editar layout...", true, None);
+    let props = MenuItem::new("Propriedades...", true, None);
+    let lock = MenuItem::new(lock_text(locked), true, None);
     let quit = MenuItem::new("Sair", true, None);
-    menu.append(&open).map_err(|e| e.to_string())?;
+    menu.append(&editor).map_err(|e| e.to_string())?;
+    menu.append(&props).map_err(|e| e.to_string())?;
+    menu.append(&PredefinedMenuItem::separator()).map_err(|e| e.to_string())?;
+    menu.append(&lock).map_err(|e| e.to_string())?;
     menu.append(&PredefinedMenuItem::separator()).map_err(|e| e.to_string())?;
     menu.append(&quit).map_err(|e| e.to_string())?;
 
-    let open_id = open.id().clone();
-    let quit_id = quit.id().clone();
+    let map = vec![
+        (editor.id().clone(), InputEvent::OpenEditor),
+        (props.id().clone(), InputEvent::OpenSettings),
+        (lock.id().clone(), InputEvent::ToggleLock),
+        (quit.id().clone(), InputEvent::Quit),
+    ];
     let proxy = Mutex::new(proxy);
 
     MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
-        let ev = if e.id == open_id {
-            Some(InputEvent::OpenSettings)
-        } else if e.id == quit_id {
-            Some(InputEvent::Quit)
-        } else {
-            None
-        };
-        if let Some(ev) = ev {
+        if let Some((_, ev)) = map.iter().find(|(id, _)| *id == e.id) {
             if let Ok(p) = proxy.lock() {
-                let _ = p.send_event(ev); // também acorda o loop do winit
+                let _ = p.send_event(*ev); // também acorda o loop do winit
             }
         }
     }));
 
-    TrayIconBuilder::new()
+    let icon = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("kbview")
         .with_icon(make_icon()?)
         .build()
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+
+    Ok(Tray { _icon: icon, lock_item: lock })
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Menu de contexto do overlay (botão direito sobre a janela destravada), em Win32 puro.
+/// Bloqueia até o usuário escolher ou dispensar e devolve o evento correspondente.
+pub fn context_menu(hwnd: isize) -> Option<InputEvent> {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu == 0 {
+            return None;
+        }
+        let add = |id: usize, text: &str| {
+            let w = wide(text);
+            AppendMenuW(menu, MF_STRING, id, w.as_ptr());
+        };
+        add(1, "Editar layout...");
+        add(2, "Propriedades...");
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        add(3, "Travar posição (clicar através)");
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        add(4, "Sair");
+
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        // Necessário para o menu fechar ao clicar fora dele
+        SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null());
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+
+        match cmd {
+            1 => Some(InputEvent::OpenEditor),
+            2 => Some(InputEvent::OpenSettings),
+            3 => Some(InputEvent::ToggleLock),
+            4 => Some(InputEvent::Quit),
+            _ => None,
+        }
+    }
 }

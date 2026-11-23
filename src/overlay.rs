@@ -434,6 +434,16 @@ impl Overlay {
         self.label_items = items;
     }
 
+    /// Liga/desliga o click-through. Desligado, a janela recebe o mouse (só onde o pixel
+    /// não é 100% transparente) e dá para arrastá-la.
+    pub fn set_click_through(&self, on: bool) {
+        unsafe {
+            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
+            let ex = if on { ex | WS_EX_TRANSPARENT } else { ex & !WS_EX_TRANSPARENT };
+            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex as isize);
+        }
+    }
+
     /// Reafirma TOPMOST (jogos borderless às vezes "roubam" o topo da pilha Z).
     pub fn keep_topmost(&self) {
         unsafe {
