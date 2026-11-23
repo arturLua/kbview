@@ -156,9 +156,22 @@ fn load_layout(name: &str) -> ResolvedLayout {
     }
 }
 
+/// Retângulo do quad + trecho de pontos. Teclas de formato livre ganham 2 px de folga para o
+/// anti-aliasing da borda não ser cortado pelo retângulo.
+fn quad_geom(k: &layout::Key) -> ([f32; 4], [u32; 2]) {
+    match k.poly {
+        Some((s, n)) => (
+            [k.rect[0] - 2.0, k.rect[1] - 2.0, k.rect[2] + 4.0, k.rect[3] + 4.0],
+            [s, n],
+        ),
+        None => (k.rect, [0, 0]),
+    }
+}
+
 /// Aplica um layout: redimensiona o canvas, refaz os textos e zera os níveis de fade.
 fn apply_layout(overlay: &mut Overlay, rl: &ResolvedLayout, level: &mut Vec<f32>) {
     overlay.resize(rl.width, rl.height);
+    overlay.set_polygon_points(&rl.points);
     overlay.set_labels(
         &rl.keys
             .iter()
@@ -497,18 +510,21 @@ fn main() {
                                 radius: [14.0; 4],
                                 border_color: [0.0; 4],
                                 border_width: 0.0,
+                                poly: [0, 0],
                             });
                         }
 
                         for (i, k) in rl.keys.iter().enumerate() {
                             if k.code == BODY {
                                 text_colors.push([0.0; 4]); // mantém os índices alinhados com os labels
+                                let (qrect, qpoly) = quad_geom(k);
                                 quads.push(Quad {
-                                    rect: k.rect,
+                                    rect: qrect,
                                     color: theme.mouse_body,
                                     radius: k.radius.unwrap_or([theme.corner_radius; 4]),
                                     border_color: [0.0; 4],
                                     border_width: 0.0,
+                                    poly: qpoly,
                                 });
                                 continue;
                             }
@@ -524,12 +540,14 @@ fn main() {
                                 animating = true;
                             }
                             text_colors.push(lerp4(theme.text_up, theme.text_down, *l));
+                            let (qrect, qpoly) = quad_geom(k);
                             quads.push(Quad {
-                                rect: k.rect,
+                                rect: qrect,
                                 color: lerp4(theme.key_up, theme.key_down, *l),
                                 radius: k.radius.unwrap_or([theme.corner_radius; 4]),
                                 border_color: lerp4(theme.border_up, theme.border_down, *l),
                                 border_width: theme.border_width,
+                                poly: qpoly,
                             });
                         }
 

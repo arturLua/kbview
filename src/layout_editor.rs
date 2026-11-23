@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, vec2, Align2, Color32, FontId, Key, Rect, RichText, Rounding, Sense, Stroke, Vec2};
+use eframe::egui::{self, vec2, Align2, Color32, FontId, Key, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2};
 
 use crate::layout::{self, KeyDef, Layout};
 use crate::theme::Theme;
@@ -25,7 +25,96 @@ const MOUSE_CATALOG: [(&str, &str, &str); 7] = [
 #[derive(Clone, Copy, PartialEq)]
 enum DragMode {
     Move,
-    Resize,
+    /// Redimensiona puxando um canto: 0 = sup-esq, 1 = sup-dir, 2 = inf-dir, 3 = inf-esq.
+    Resize(usize),
+    /// Arredonda um canto (mesma numeração) puxando a bolinha.
+    Radius(usize),
+    /// Formato livre: move o vértice de índice `n`.
+    Vertex(usize),
+    /// Formato livre: raio de arredondamento do vértice de índice `n`.
+    VertexRadius(usize),
+}
+
+/// Lado do quadradinho de redimensionar em cada canto (px de tela).
+const RESIZE_HANDLE: f32 = 11.0;
+/// Distância mínima da bolinha de raio até o canto, para não cobrir o quadradinho (px de tela).
+const RADIUS_INSET: f32 = 14.0;
+/// Direção "para dentro da tecla" de cada canto, na ordem sup-esq, sup-dir, inf-dir, inf-esq.
+const INWARD: [(f32, f32); 4] = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)];
+
+fn corners(r: Rect) -> [Pos2; 4] {
+    [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()]
+}
+
+/// Onde fica a bolinha de raio do canto `c`: na diagonal, para dentro, afastada conforme o raio.
+fn radius_handle_pos(r: Rect, c: usize, radius_px: f32) -> Pos2 {
+    let m = r.width().min(r.height()) / 2.0;
+    let off = (radius_px.min(m) + RADIUS_INSET).min(m);
+    corners(r)[c] + vec2(INWARD[c].0, INWARD[c].1) * off
+}
+
+/// Contorno de uma tecla de formato livre em pixels de tela (com os cantos já arredondados).
+fn screen_poly(k: &KeyDef, r: Rect, pitch_px: f32) -> Vec<Pos2> {
+    match &k.poly {
+        Some(v) => layout::flatten_poly(v, [r.min.x, r.min.y, r.width(), r.height()], pitch_px)
+            .into_iter()
+            .map(|p| Pos2::new(p[0], p[1]))
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Vértices de controle (sem arredondar) em pixels de tela.
+fn control_pts(k: &KeyDef, r: Rect) -> Vec<Pos2> {
+    k.poly
+        .iter()
+        .flatten()
+        .map(|v| Pos2::new(r.min.x + v[0] * r.width(), r.min.y + v[1] * r.height()))
+        .collect()
+}
+
+fn point_in_poly(pts: &[Pos2], p: Pos2) -> bool {
+    let n = pts.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let (a, b) = (pts[i], pts[j]);
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Direção da bissetriz do vértice `i` (para onde a bolinha de raio fica).
+fn bisector(pts: &[Pos2], i: usize) -> Vec2 {
+    let n = pts.len();
+    let (prev, cur, next) = (pts[(i + n - 1) % n], pts[i], pts[(i + 1) % n]);
+    let a = (prev - cur).normalized();
+    let b = (next - cur).normalized();
+    let s = a + b;
+    if s.length() < 1e-3 {
+        vec2(-a.y, a.x)
+    } else {
+        s.normalized()
+    }
+}
+
+/// (distância, posição 0..1 ao longo do segmento) do ponto `p` ao segmento a-b.
+fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> (f32, f32) {
+    let ab = b - a;
+    let l2 = ab.length_sq().max(1e-6);
+    let t = ((p - a).dot(ab) / l2).clamp(0.0, 1.0);
+    (p.distance(a + ab * t), t)
+}
+
+/// Retângulo com cantos arredondados como contorno livre (ponto de partida da edição).
+fn rect_to_poly(round: [f32; 4]) -> Vec<[f32; 3]> {
+    vec![[0.0, 0.0, round[0]], [1.0, 0.0, round[1]], [1.0, 1.0, round[2]], [0.0, 1.0, round[3]]]
 }
 
 struct Drag {
@@ -51,6 +140,8 @@ pub struct Editor {
     show_copy: bool,    // linha "criar cópia" visível
     show_general: bool, // linha de ajustes gerais visível
     show_adv: bool,     // opções avançadas da tecla selecionada
+    theme_radius: f32,  // corner_radius do tema (px): raio das teclas sem "cantos próprios"
+    sel_vertex: Option<usize>, // vértice selecionado (teclas de formato livre)
 }
 
 fn sanitize(name: &str) -> String {
@@ -103,6 +194,7 @@ fn key_from_pick(p: Pick, x: f32) -> KeyDef {
             mouse: None,
             body: false,
             round: None,
+            poly: None,
             x,
             y: 0.0,
             w: 1.0,
@@ -115,6 +207,7 @@ fn key_from_pick(p: Pick, x: f32) -> KeyDef {
             mouse: Some(name.to_string()),
             body: false,
             round: None,
+            poly: None,
             x,
             y: 0.0,
             w: 1.0,
@@ -199,6 +292,8 @@ impl Editor {
             show_copy: false,
             show_general: false,
             show_adv: false,
+            theme_radius: 8.0,
+            sel_vertex: None,
         }
     }
 
@@ -220,6 +315,7 @@ impl Editor {
     fn load(&mut self, name: &str) {
         self.loaded_name = name.to_string();
         self.selected = None;
+        self.sel_vertex = None;
         self.drag = None;
         self.zoom = 0.0;
         self.dirty_since = None;
@@ -259,6 +355,7 @@ impl Editor {
             self.load(&name);
         }
 
+        self.theme_radius = theme.corner_radius;
         self.top_bar(ui, theme, status, layouts);
         self.copy_row(ui, theme, status, layouts);
         self.general_row(ui);
@@ -283,7 +380,7 @@ impl Editor {
 
         // ---- Canvas (reserva espaço para o painel da tecla selecionada) ----
         let extra = if self.selected.is_some() && self.show_adv { 90.0 } else { 0.0 };
-        let canvas_h = (ui.available_height() - 175.0 - extra).clamp(150.0, 520.0);
+        let canvas_h = (ui.available_height() - 210.0 - extra).clamp(150.0, 520.0);
         egui::ScrollArea::both()
             .id_source("canvas_scroll")
             .max_height(canvas_h)
@@ -485,11 +582,13 @@ impl Editor {
     fn canvas(&mut self, ui: &mut egui::Ui) {
         let zoom = self.zoom.max(0.1);
         let snap = self.snap;
+        let theme_r = self.theme_radius;
         let Some(layout) = self.layout.as_mut() else { return };
 
         let pitch = layout.pitch.max(8.0);
         let gap = layout.gap.max(0.0);
         let margin = layout.margin.max(0.0);
+        let def_r = theme_r / pitch; // raio padrão do tema em unidades de tecla
         let (mx, my) = extents(layout);
         let content = vec2(mx * pitch - gap + 2.0 * margin, my * pitch - gap + 2.0 * margin) * zoom;
 
@@ -504,26 +603,125 @@ impl Editor {
                 vec2((k.w * pitch - gap).max(2.0), (k.h * pitch - gap).max(2.0)) * zoom,
             )
         };
-        let handle_of = |r: Rect| Rect::from_min_max(r.max - vec2(14.0, 14.0), r.max);
+        // Raio de um canto em pixels de tela
+        let radius_px = move |k: &KeyDef, c: usize| k.round.map(|q| q[c]).unwrap_or(def_r) * pitch * zoom;
+
+        // Reajusta x/y/w/h da tecla ao contorno (pontos em pixels de tela) e renormaliza os vértices
+        let refit = move |k: &mut KeyDef, pts: &[Pos2]| {
+            if pts.len() < 3 {
+                return;
+            }
+            let (mut lo, mut hi) = (pts[0], pts[0]);
+            for p in pts {
+                lo.x = lo.x.min(p.x);
+                lo.y = lo.y.min(p.y);
+                hi.x = hi.x.max(p.x);
+                hi.y = hi.y.max(p.y);
+            }
+            let ew = (hi.x - lo.x).max(2.0);
+            let eh = (hi.y - lo.y).max(2.0);
+            k.x = (((lo.x - origin.x) / zoom - margin) / pitch).max(0.0);
+            k.y = (((lo.y - origin.y) / zoom - margin) / pitch).max(0.0);
+            k.w = ((ew / zoom + gap) / pitch).max(0.05);
+            k.h = ((eh / zoom + gap) / pitch).max(0.05);
+            if let Some(v) = k.poly.as_mut() {
+                for (q, p) in v.iter_mut().zip(pts) {
+                    q[0] = (p.x - lo.x) / ew;
+                    q[1] = (p.y - lo.y) / eh;
+                }
+            }
+        };
+        // Remove o vértice `vi` (mínimo de 3) e reajusta a forma
+        let drop_vertex = move |k: &mut KeyDef, vi: usize| {
+            let r = rect_of(&*k);
+            let mut pts = control_pts(&*k, r);
+            if pts.len() > 3 && vi < pts.len() {
+                pts.remove(vi);
+                if let Some(v) = k.poly.as_mut() {
+                    v.remove(vi);
+                }
+                refit(k, &pts);
+            }
+        };
+
+        // A tecla está sob o ponteiro? (formato livre: dentro do contorno)
+        let key_hit = move |k: &KeyDef, p: Pos2| -> bool {
+            let r = rect_of(k);
+            if k.poly.is_some() {
+                r.expand(2.0).contains(p) && point_in_poly(&screen_poly(k, r, pitch * zoom), p)
+            } else {
+                r.contains(p)
+            }
+        };
+        // Qual alça (se alguma) está sob o ponteiro
+        let hit_handle = move |k: &KeyDef, p: Pos2, sv: Option<usize>| -> Option<DragMode> {
+            let r = rect_of(k);
+            if let Some(v) = &k.poly {
+                let cp = control_pts(k, r);
+                if let Some(i) = sv.filter(|&i| i < cp.len()) {
+                    let hp = cp[i] + bisector(&cp, i) * (v[i][2] * pitch * zoom + RADIUS_INSET);
+                    if hp.distance(p) <= 9.0 {
+                        return Some(DragMode::VertexRadius(i));
+                    }
+                }
+                let mut best: Option<(f32, usize)> = None;
+                for (i, q) in cp.iter().enumerate() {
+                    let d = q.distance(p);
+                    if d <= 9.0 && best.map_or(true, |(bd, _)| d < bd) {
+                        best = Some((d, i));
+                    }
+                }
+                return best.map(|(_, i)| DragMode::Vertex(i));
+            }
+            // Retângulo: bolinha de raio primeiro, depois quadradinho do canto
+            let mut best: Option<(f32, usize)> = None;
+            for c in 0..4 {
+                let d = radius_handle_pos(r, c, radius_px(k, c)).distance(p);
+                if d <= 9.0 && best.map_or(true, |(bd, _)| d < bd) {
+                    best = Some((d, c));
+                }
+            }
+            if let Some((_, c)) = best {
+                return Some(DragMode::Radius(c));
+            }
+            for (c, pt) in corners(r).iter().enumerate() {
+                if Rect::from_center_size(*pt, vec2(RESIZE_HANDLE, RESIZE_HANDLE)).expand(3.0).contains(p) {
+                    return Some(DragMode::Resize(c));
+                }
+            }
+            None
+        };
 
         // ---- Interação ----
         if resp.drag_started() {
             if let Some(p) = ui.input(|i| i.pointer.press_origin()) {
                 let mut target: Option<(usize, DragMode)> = None;
                 if let Some(s) = self.selected {
-                    if s < layout.keys.len() && handle_of(rect_of(&layout.keys[s])).expand(4.0).contains(p) {
-                        target = Some((s, DragMode::Resize));
+                    if s < layout.keys.len() {
+                        if let Some(m) = hit_handle(&layout.keys[s], p, self.sel_vertex) {
+                            target = Some((s, m));
+                        }
                     }
                 }
                 if target.is_none() {
                     for i in (0..layout.keys.len()).rev() {
-                        if rect_of(&layout.keys[i]).contains(p) {
+                        if key_hit(&layout.keys[i], p) {
                             target = Some((i, DragMode::Move));
                             break;
                         }
                     }
                 }
                 if let Some((i, mode)) = target {
+                    // Arredondar uma tecla sem "cantos próprios": parte do raio do tema
+                    if matches!(mode, DragMode::Radius(_)) && layout.keys[i].round.is_none() {
+                        layout.keys[i].round = Some([def_r; 4]);
+                    }
+                    if self.selected != Some(i) {
+                        self.sel_vertex = None;
+                    }
+                    if let DragMode::Vertex(j) | DragMode::VertexRadius(j) = mode {
+                        self.sel_vertex = Some(j);
+                    }
                     let k = &layout.keys[i];
                     self.selected = Some(i);
                     self.drag = Some(Drag {
@@ -539,6 +737,8 @@ impl Editor {
             if let Some(d) = self.drag.as_mut() {
                 d.accum += resp.drag_delta();
                 let du = d.accum / (pitch * zoom);
+                let shift = ui.input(|i| i.modifiers.shift);
+                let pointer = ui.input(|i| i.pointer.latest_pos());
                 let sn = |v: f32| if snap > 0.0 { (v / snap).round() * snap } else { v };
                 if let Some(k) = layout.keys.get_mut(d.idx) {
                     match d.mode {
@@ -546,10 +746,108 @@ impl Editor {
                             k.x = sn(d.origin[0] + du.x).max(0.0);
                             k.y = sn(d.origin[1] + du.y).max(0.0);
                         }
-                        DragMode::Resize => {
+                        DragMode::Resize(c) => {
+                            // O canto oposto fica parado. Shift = mantém a proporção.
+                            let [ox, oy, ow, oh] = d.origin;
                             let min = snap.max(0.25);
-                            k.w = sn(d.origin[2] + du.x).max(min);
-                            k.h = sn(d.origin[3] + du.y).max(min);
+                            let left = c == 0 || c == 3;
+                            let top = c == 0 || c == 1;
+                            let (mut nx, mut ny) = (ox, oy);
+                            let mut nw: f32;
+                            let mut nh: f32;
+                            if shift {
+                                let wx = if left { -du.x } else { du.x };
+                                let hy = if top { -du.y } else { du.y };
+                                let f = (((ow + wx) / ow + (oh + hy) / oh) * 0.5).max(min / ow.min(oh));
+                                nw = ow * f;
+                                nh = oh * f;
+                                nx = if left { ox + ow - nw } else { ox };
+                                ny = if top { oy + oh - nh } else { oy };
+                            } else {
+                                if left {
+                                    nx = sn(ox + du.x).min(ox + ow - min);
+                                    nw = ox + ow - nx;
+                                } else {
+                                    nw = (sn(ox + ow + du.x) - ox).max(min);
+                                }
+                                if top {
+                                    ny = sn(oy + du.y).min(oy + oh - min);
+                                    nh = oy + oh - ny;
+                                } else {
+                                    nh = (sn(oy + oh + du.y) - oy).max(min);
+                                }
+                            }
+                            if nx < 0.0 {
+                                nw += nx;
+                                nx = 0.0;
+                            }
+                            if ny < 0.0 {
+                                nh += ny;
+                                ny = 0.0;
+                            }
+                            k.x = nx;
+                            k.y = ny;
+                            k.w = nw.max(min);
+                            k.h = nh.max(min);
+                        }
+                        DragMode::Radius(c) => {
+                            // Raio = quanto o ponteiro se afasta do canto na diagonal (menos o recuo da bolinha).
+                            // Shift = os 4 cantos juntos.
+                            if let Some(p) = pointer {
+                                let corner = corners(rect_of(&*k))[c];
+                                let (sx, sy) = INWARD[c];
+                                let off = ((p.x - corner.x) * sx + (p.y - corner.y) * sy) * 0.5;
+                                let max_r = (k.w * pitch - gap).min(k.h * pitch - gap).max(0.0) * 0.5 / pitch;
+                                let v = (off - RADIUS_INSET).max(0.0) / (pitch * zoom);
+                                let v = ((v / 0.02).round() * 0.02).clamp(0.0, max_r);
+                                let q = k.round.get_or_insert([def_r; 4]);
+                                if shift {
+                                    *q = [v; 4];
+                                } else {
+                                    q[c] = v;
+                                }
+                            }
+                        }
+                        DragMode::Vertex(j) => {
+                            // O vértice segue o ponteiro (alinhado à grade; Shift = livre) e a tecla
+                            // se reajusta ao novo contorno.
+                            if let Some(p) = pointer {
+                                let u = vec2(
+                                    ((p.x - origin.x) / zoom - margin) / pitch,
+                                    ((p.y - origin.y) / zoom - margin) / pitch,
+                                );
+                                let snapv = |v: f32| if shift { v } else { sn(v) };
+                                let u = vec2(snapv(u.x).max(0.0), snapv(u.y).max(0.0));
+                                let target = origin + (vec2(margin, margin) + u * pitch) * zoom;
+                                let r = rect_of(&*k);
+                                let mut pts = control_pts(&*k, r);
+                                if j < pts.len() {
+                                    pts[j] = target;
+                                    refit(k, &pts);
+                                }
+                            }
+                        }
+                        DragMode::VertexRadius(j) => {
+                            // Raio = distância do ponteiro ao vértice ao longo da bissetriz (menos o recuo).
+                            // Shift = todos os vértices juntos.
+                            if let Some(p) = pointer {
+                                let r = rect_of(&*k);
+                                let cp = control_pts(&*k, r);
+                                if j < cp.len() {
+                                    let off = (p - cp[j]).dot(bisector(&cp, j));
+                                    let v = (off - RADIUS_INSET).max(0.0) / (pitch * zoom);
+                                    let v = ((v / 0.02).round() * 0.02).clamp(0.0, 3.0);
+                                    if let Some(poly) = k.poly.as_mut() {
+                                        if shift {
+                                            for q in poly.iter_mut() {
+                                                q[2] = v;
+                                            }
+                                        } else {
+                                            poly[j][2] = v;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -560,11 +858,68 @@ impl Editor {
         }
         if resp.clicked() {
             if let Some(p) = resp.interact_pointer_pos() {
-                self.selected = (0..layout.keys.len()).rev().find(|&i| rect_of(&layout.keys[i]).contains(p));
+                // Clicar numa alça não desmarca a tecla (e, num vértice, seleciona o vértice)
+                let hit = self
+                    .selected
+                    .filter(|&s| s < layout.keys.len())
+                    .and_then(|s| hit_handle(&layout.keys[s], p, self.sel_vertex));
+                match hit {
+                    Some(DragMode::Vertex(j)) | Some(DragMode::VertexRadius(j)) => self.sel_vertex = Some(j),
+                    Some(_) => {}
+                    None => {
+                        let new = (0..layout.keys.len()).rev().find(|&i| key_hit(&layout.keys[i], p));
+                        if new != self.selected {
+                            self.sel_vertex = None;
+                        }
+                        self.selected = new;
+                    }
+                }
+            }
+        }
+        // Duplo clique numa aresta do contorno livre: acrescenta um vértice ali
+        if resp.double_clicked() {
+            if let (Some(p), Some(s)) = (resp.interact_pointer_pos(), self.selected) {
+                if let Some(k) = layout.keys.get_mut(s) {
+                    if k.poly.is_some() {
+                        let r = rect_of(&*k);
+                        let cp = control_pts(&*k, r);
+                        let n = cp.len();
+                        let on_vertex = cp.iter().any(|q| q.distance(p) <= 10.0);
+                        let mut best: Option<(f32, usize, f32)> = None;
+                        for i in 0..n {
+                            let (d, t) = seg_dist(p, cp[i], cp[(i + 1) % n]);
+                            if d <= 8.0 && best.map_or(true, |b| d < b.0) {
+                                best = Some((d, i, t));
+                            }
+                        }
+                        if let (false, Some((_, i, t))) = (on_vertex, best) {
+                            if let Some(v) = k.poly.as_mut() {
+                                let (a, b) = (v[i], v[(i + 1) % n]);
+                                v.insert(i + 1, [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, 0.0]);
+                                self.sel_vertex = Some(i + 1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Botão direito sobre um vértice: remove (mínimo de 3)
+        if resp.secondary_clicked() {
+            if let (Some(p), Some(s)) = (resp.interact_pointer_pos(), self.selected) {
+                if let Some(k) = layout.keys.get_mut(s) {
+                    if k.poly.is_some() {
+                        let r = rect_of(&*k);
+                        let cp = control_pts(&*k, r);
+                        if let Some(i) = cp.iter().position(|q| q.distance(p) <= 10.0) {
+                            drop_vertex(k, i);
+                            self.sel_vertex = None;
+                        }
+                    }
+                }
             }
         }
 
-        // Teclado: Delete remove, setas movem (só se nenhum campo de texto está em foco)
+        // Teclado: Delete remove (o vértice selecionado, se houver; senão a tecla), setas movem
         if !ui.ctx().wants_keyboard_input() {
             if let Some(s) = self.selected.filter(|&s| s < layout.keys.len()) {
                 let step = if snap > 0.0 { snap } else { 0.05 };
@@ -578,8 +933,17 @@ impl Editor {
                     )
                 });
                 if del {
-                    layout.keys.remove(s);
-                    self.selected = None;
+                    let vcount = layout.keys[s].poly.as_ref().map(|v| v.len());
+                    match (vcount, self.sel_vertex) {
+                        (Some(n), Some(vi)) if n > 3 && vi < n => {
+                            drop_vertex(&mut layout.keys[s], vi);
+                            self.sel_vertex = None;
+                        }
+                        _ => {
+                            layout.keys.remove(s);
+                            self.selected = None;
+                        }
+                    }
                 } else {
                     let k = &mut layout.keys[s];
                     if l {
@@ -598,10 +962,26 @@ impl Editor {
             }
         }
 
-        // Cursor de redimensionar sobre a alça da tecla selecionada
-        if let (Some(p), Some(s)) = (resp.hover_pos(), self.selected) {
-            if s < layout.keys.len() && handle_of(rect_of(&layout.keys[s])).contains(p) {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+        // Cursor: sobre uma alça (ou durante o arrasto) mostra o que vai acontecer
+        let icon_for = |m: DragMode| match m {
+            DragMode::Resize(c) => {
+                if c == 0 || c == 2 {
+                    egui::CursorIcon::ResizeNwSe
+                } else {
+                    egui::CursorIcon::ResizeNeSw
+                }
+            }
+            DragMode::Radius(_) | DragMode::VertexRadius(_) => egui::CursorIcon::Grab,
+            DragMode::Vertex(_) => egui::CursorIcon::Move,
+            DragMode::Move => egui::CursorIcon::Grabbing,
+        };
+        if let Some(d) = &self.drag {
+            ui.ctx().set_cursor_icon(icon_for(d.mode));
+        } else if let (Some(p), Some(s)) = (resp.hover_pos(), self.selected) {
+            if s < layout.keys.len() {
+                if let Some(m) = hit_handle(&layout.keys[s], p, self.sel_vertex) {
+                    ui.ctx().set_cursor_icon(icon_for(m));
+                }
             }
         }
 
@@ -612,7 +992,10 @@ impl Editor {
         painter.rect_filled(overlay_rect, Rounding::same(6.0), Color32::from_gray(34));
         painter.rect_stroke(overlay_rect, Rounding::same(6.0), Stroke::new(1.0_f32, Color32::from_gray(90)));
 
+        let accent = Color32::from_rgb(0, 170, 255);
+        let orange = Color32::from_rgb(255, 140, 0);
         let font = FontId::proportional((14.0 * zoom).clamp(8.0, 22.0));
+        let hover = if self.drag.is_none() { resp.hover_pos() } else { None };
         for (i, k) in layout.keys.iter().enumerate() {
             let r = rect_of(k);
             let invalid = k.mouse.is_none() && k.scancode.is_none() && !k.body;
@@ -625,25 +1008,92 @@ impl Editor {
             } else {
                 Color32::from_rgb(52, 56, 68)
             };
-            let rounding = match k.round {
-                Some(q) => {
-                    let m = r.width().min(r.height()) / 2.0;
-                    let f = |v: f32| (v * pitch * zoom).min(m);
-                    Rounding { nw: f(q[0]), ne: f(q[1]), se: f(q[2]), sw: f(q[3]) }
+            let selected = self.selected == Some(i);
+
+            if k.poly.is_some() {
+                // Formato livre: preenche o contorno (triangulado) e desenha o rótulo
+                let pts = screen_poly(k, r, pitch * zoom);
+                let flat: Vec<[f32; 2]> = pts.iter().map(|p| [p.x, p.y]).collect();
+                let mut mesh = egui::Mesh::default();
+                for p in &pts {
+                    mesh.colored_vertex(*p, fill);
                 }
-                None => Rounding::same((6.0 * zoom).max(2.0)),
-            };
-            painter.rect_filled(r, rounding, fill);
-            painter.with_clip_rect(r).text(
-                r.center(),
-                Align2::CENTER_CENTER,
-                &k.label,
-                font.clone(),
-                Color32::from_gray(235),
-            );
-            if self.selected == Some(i) {
-                painter.rect_stroke(r, rounding, Stroke::new(2.0_f32, Color32::from_rgb(0, 170, 255)));
-                painter.rect_filled(handle_of(r), 2.0, Color32::from_rgb(0, 170, 255));
+                for t in layout::triangulate(&flat) {
+                    mesh.add_triangle(t[0] as u32, t[1] as u32, t[2] as u32);
+                }
+                painter.add(egui::Shape::mesh(mesh));
+                painter.with_clip_rect(r).text(
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    &k.label,
+                    font.clone(),
+                    Color32::from_gray(235),
+                );
+                if selected {
+                    painter.add(egui::Shape::closed_line(pts, Stroke::new(2.0_f32, accent)));
+                }
+            } else {
+                let m = r.width().min(r.height()) / 2.0;
+                let rounding = match k.round {
+                    Some(q) => {
+                        let f = |v: f32| (v * pitch * zoom).min(m);
+                        Rounding { nw: f(q[0]), ne: f(q[1]), se: f(q[2]), sw: f(q[3]) }
+                    }
+                    None => Rounding::same((theme_r * zoom).min(m)),
+                };
+                painter.rect_filled(r, rounding, fill);
+                painter.with_clip_rect(r).text(
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    &k.label,
+                    font.clone(),
+                    Color32::from_gray(235),
+                );
+                if selected {
+                    painter.rect_stroke(r, rounding, Stroke::new(2.0_f32, accent));
+                }
+            }
+
+            if selected {
+                if let Some(v) = &k.poly {
+                    // Contorno de controle: arestas (a que está sob o ponteiro fica laranja:
+                    // duplo clique ali acrescenta um vértice) e os vértices
+                    let cp = control_pts(k, r);
+                    let n = cp.len();
+                    for e in 0..n {
+                        let (a, b) = (cp[e], cp[(e + 1) % n]);
+                        let hot = hover.map_or(false, |h| {
+                            seg_dist(h, a, b).0 <= 6.0 && cp.iter().all(|q| q.distance(h) > 10.0)
+                        });
+                        let (w, c) = if hot { (3.0_f32, orange) } else { (1.0_f32, accent.gamma_multiply(0.6)) };
+                        painter.line_segment([a, b], Stroke::new(w, c));
+                    }
+                    for (vi, q) in cp.iter().enumerate() {
+                        let sel = self.sel_vertex == Some(vi);
+                        painter.rect_filled(
+                            Rect::from_center_size(*q, vec2(9.0, 9.0)),
+                            2.0,
+                            if sel { Color32::WHITE } else { accent },
+                        );
+                    }
+                    // Bolinha de raio só no vértice selecionado (evita sobreposição)
+                    if let Some(vi) = self.sel_vertex.filter(|&vi| vi < n) {
+                        let hp = cp[vi] + bisector(&cp, vi) * (v[vi][2] * pitch * zoom + RADIUS_INSET);
+                        painter.line_segment([cp[vi], hp], Stroke::new(1.0_f32, accent.gamma_multiply(0.6)));
+                        painter.circle_filled(hp, 5.0, Color32::from_gray(25));
+                        painter.circle_stroke(hp, 5.0, Stroke::new(1.5_f32, accent));
+                    }
+                } else {
+                    // Retângulo: quadradinhos nos 4 cantos (redimensionar) e bolinhas (arredondar)
+                    for pt in corners(r) {
+                        painter.rect_filled(Rect::from_center_size(pt, vec2(RESIZE_HANDLE, RESIZE_HANDLE)), 2.0, accent);
+                    }
+                    for c in 0..4 {
+                        let hp = radius_handle_pos(r, c, radius_px(k, c));
+                        painter.circle_filled(hp, 5.0, Color32::from_gray(25));
+                        painter.circle_stroke(hp, 5.0, Stroke::new(1.5_f32, accent));
+                    }
+                }
             }
         }
     }
@@ -667,6 +1117,8 @@ impl Editor {
         let catalog = &self.catalog;
         let filter = &mut self.key_filter;
         let show_adv = &mut self.show_adv;
+        let def_r = self.theme_radius / layout.pitch.max(8.0);
+        let mut reset_vertex = false;
 
         {
             let k = &mut layout.keys[i];
@@ -688,6 +1140,11 @@ impl Editor {
                                 pick = Some(p);
                             }
                         });
+                    }
+                    let mut free = k.poly.is_some();
+                    if ui.checkbox(&mut free, "Formato livre").changed() {
+                        k.poly = if free { Some(rect_to_poly(k.round.unwrap_or([def_r; 4]))) } else { None };
+                        reset_vertex = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Remover").clicked() {
@@ -733,10 +1190,10 @@ impl Editor {
                     });
                     ui.horizontal_wrapped(|ui| {
                         let mut custom = k.round.is_some();
-                        if ui.checkbox(&mut custom, "Cantos próprios").changed() {
+                        if k.poly.is_none() && ui.checkbox(&mut custom, "Cantos próprios").changed() {
                             k.round = if custom { Some([0.25; 4]) } else { None };
                         }
-                        if let Some(r) = k.round.as_mut() {
+                        if let (true, Some(r)) = (k.poly.is_none(), k.round.as_mut()) {
                             for (name, v) in ["sup. esq.", "sup. dir.", "inf. dir.", "inf. esq."].iter().zip(r.iter_mut()) {
                                 ui.label(*name);
                                 ui.add(egui::DragValue::new(v).speed(0.02).clamp_range(0.0..=3.0).fixed_decimals(2));
@@ -744,7 +1201,20 @@ impl Editor {
                         }
                     });
                 }
+                ui.label(
+                    RichText::new(if k.poly.is_some() {
+                        "Formato livre: arraste os vértices (Shift = sem grade). Duplo clique numa aresta acrescenta um vértice; clique direito (ou Delete) num vértice remove. A bolinha do vértice selecionado arredonda (Shift = todos)."
+                    } else {
+                        "Quadradinhos nos cantos: redimensionar (Shift mantém a proporção). Bolinhas: arredondar o canto (Shift = os 4 juntos). Para pontas e lados inclinados, marque \"Formato livre\"."
+                    })
+                        .small()
+                        .color(st::TEXT_DIM),
+                );
             });
+        }
+
+        if reset_vertex {
+            self.sel_vertex = None;
         }
 
         if let Some(p) = pick {

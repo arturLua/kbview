@@ -25,11 +25,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
+use crate::layout::MAX_POLY_POINTS;
 use crate::theme::Theme;
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 const MAX_QUADS: u64 = 256;
 const ULW_ALPHA: u32 = 2;
+/// Buffer uniform com os contornos dos polígonos: 2 pontos por vec4 (16 bytes).
+const PTS_BYTES: u64 = (MAX_POLY_POINTS / 2 * 16) as u64;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -39,10 +42,12 @@ pub struct Quad {
     pub radius: [f32; 4],
     pub border_color: [f32; 4],
     pub border_width: f32,
+    /// (início, quantidade) no buffer de pontos; quantidade 0 = tecla retangular.
+    pub poly: [u32; 2],
 }
 
-const ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
-    0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32
+const ATTRS: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
+    0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32, 5 => Uint32x2
 ];
 
 /// Texto já modelado (shaped) e posicionado; só a cor muda a cada frame.
@@ -71,6 +76,7 @@ pub struct Overlay {
     bits: *mut u8,
     bmp: isize,
     bgl: wgpu::BindGroupLayout,
+    pts_buf: wgpu::Buffer,
     // texto
     font_system: FontSystem,
     swash: SwashCache,
@@ -152,23 +158,44 @@ impl Overlay {
             contents: bytemuck::cast_slice(&[w as f32, h as f32, 0.0f32, 0.0f32]),
             usage: wgpu::BufferUsages::UNIFORM,
         });
+        let pts_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("polys"),
+            size: PTS_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
         });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &bgl,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: pts_buf.as_entire_binding() },
+            ],
         });
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -241,7 +268,7 @@ impl Overlay {
 
         Self {
             device, queue, pipeline, bind_group, quad_buf, target, target_view, readback,
-            w, h, padded_row, hwnd, screen_dc, mem_dc, bits, bmp, bgl,
+            w, h, padded_row, hwnd, screen_dc, mem_dc, bits, bmp, bgl, pts_buf,
             font_system, swash, atlas, text_renderer,
             family: None,
             face_pos: None,
@@ -290,7 +317,10 @@ impl Overlay {
         self.bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.bgl,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: self.pts_buf.as_entire_binding() },
+            ],
         });
 
         unsafe {
@@ -376,6 +406,23 @@ impl Overlay {
         self.family = family;
         self.font_size = t.font_size.clamp(6.0, 120.0);
         self.rebuild_labels();
+    }
+
+    /// Envia os contornos (em pixels do overlay) das teclas de formato livre. Cada `Quad` com
+    /// `poly = [início, quantidade]` aponta para um trecho desta lista.
+    pub fn set_polygon_points(&mut self, pts: &[[f32; 2]]) {
+        let mut data = vec![[0.0f32; 4]; MAX_POLY_POINTS / 2];
+        for (i, p) in pts.iter().take(MAX_POLY_POINTS).enumerate() {
+            let slot = &mut data[i / 2];
+            if i % 2 == 0 {
+                slot[0] = p[0];
+                slot[1] = p[1];
+            } else {
+                slot[2] = p[0];
+                slot[3] = p[1];
+            }
+        }
+        self.queue.write_buffer(&self.pts_buf, 0, bytemuck::cast_slice(&data));
     }
 
     /// Define os textos (um por tecla, na mesma ordem das cores passadas em `render`).

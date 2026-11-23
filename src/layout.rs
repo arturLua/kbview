@@ -12,6 +12,8 @@ pub const EXT: u16 = 0x100;
 pub const MOUSE_BASE: u16 = 0x200;
 pub const WHEEL_UP: u16 = MOUSE_BASE + 5;
 pub const WHEEL_DOWN: u16 = MOUSE_BASE + 6;
+/// Máximo de pontos (já com cantos arredondados) somados de todos os polígonos do layout.
+pub const MAX_POLY_POINTS: usize = 2048;
 pub const BODY: u16 = 0xFFFF; // "código" do corpo decorativo (nunca acende)
 
 /// A ordem tem que casar com os índices de botões em input.rs (left, right, middle, x1, x2).
@@ -86,6 +88,10 @@ pub struct KeyDef {
     /// None = usa o `corner_radius` do tema.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round: Option<[f32; 4]>,
+    /// Contorno livre: vértices [x, y, raio]. x e y vão de 0 a 1 dentro do retângulo da tecla;
+    /// raio em unidades de tecla (0 = ponta viva). Quando existe, substitui o retângulo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poly: Option<Vec<[f32; 3]>>,
     pub x: f32,
     pub y: f32,
     #[serde(default = "one")]
@@ -113,10 +119,13 @@ pub struct Key {
     pub code: u16,
     pub rect: [f32; 4], // x, y, w, h em pixels
     pub radius: Option<[f32; 4]>, // raios dos cantos em pixels
+    pub poly: Option<(u32, u32)>, // trecho de `ResolvedLayout::points` com o contorno
 }
 
 pub struct ResolvedLayout {
     pub keys: Vec<Key>,
+    /// Contornos (pixels do overlay) de todas as teclas de formato livre, em sequência.
+    pub points: Vec<[f32; 2]>,
     pub width: u32,
     pub height: u32,
 }
@@ -181,6 +190,7 @@ impl Layout {
         let margin = self.margin.max(0.0);
 
         let mut keys = Vec::with_capacity(self.keys.len());
+        let mut points: Vec<[f32; 2]> = Vec::new();
         let (mut max_x, mut max_y) = (0.0f32, 0.0f32);
 
         for d in &self.keys {
@@ -200,16 +210,31 @@ impl Layout {
                 continue;
             };
 
+            let rect = [
+                margin + d.x * pitch,
+                margin + d.y * pitch,
+                d.w * pitch - gap,
+                d.h * pitch - gap,
+            ];
+            let poly = match &d.poly {
+                Some(v) if v.len() >= 3 => {
+                    let dense = flatten_poly(v, rect, pitch);
+                    if points.len() + dense.len() <= MAX_POLY_POINTS {
+                        let start = points.len() as u32;
+                        points.extend_from_slice(&dense);
+                        Some((start, dense.len() as u32))
+                    } else {
+                        None // pontos demais: cai para o retângulo
+                    }
+                }
+                _ => None,
+            };
             keys.push(Key {
                 label: d.label.clone(),
                 code,
-                rect: [
-                    margin + d.x * pitch,
-                    margin + d.y * pitch,
-                    d.w * pitch - gap,
-                    d.h * pitch - gap,
-                ],
+                rect,
                 radius: d.round.map(|r| r.map(|v| v * pitch)),
+                poly,
             });
             max_x = max_x.max(d.x + d.w);
             max_y = max_y.max(d.y + d.h);
@@ -217,6 +242,7 @@ impl Layout {
 
         ResolvedLayout {
             keys,
+            points,
             width: ((max_x * pitch - gap + 2.0 * margin).ceil() as u32).max(64),
             height: ((max_y * pitch - gap + 2.0 * margin).ceil() as u32).max(64),
         }
@@ -244,6 +270,128 @@ impl Layout {
     }
 }
 
+/// Contorno livre -> pontos em pixels, com cada vértice arredondado pelo seu raio.
+/// `verts` = [x, y, raio] (x, y em 0..1 dentro de `rect` = [x, y, w, h] em pixels;
+/// raio em unidades de tecla, multiplicado por `pitch`). Raio 0 = ponta viva.
+pub fn flatten_poly(verts: &[[f32; 3]], rect: [f32; 4], pitch: f32) -> Vec<[f32; 2]> {
+    use std::f32::consts::PI;
+    let n = verts.len();
+    let p: Vec<[f32; 2]> = verts
+        .iter()
+        .map(|v| [rect[0] + v[0] * rect[2], rect[1] + v[1] * rect[3]])
+        .collect();
+    if n < 3 {
+        return p;
+    }
+    let sub = |a: [f32; 2], b: [f32; 2]| [a[0] - b[0], a[1] - b[1]];
+    let len = |a: [f32; 2]| (a[0] * a[0] + a[1] * a[1]).sqrt();
+
+    let mut out = Vec::with_capacity(n * 6);
+    for i in 0..n {
+        let (prev, cur, next) = (p[(i + n - 1) % n], p[i], p[(i + 1) % n]);
+        let r = (verts[i][2] * pitch).max(0.0);
+        let (la, lb) = (sub(prev, cur), sub(next, cur));
+        let (ll_a, ll_b) = (len(la), len(lb));
+        if r < 0.5 || ll_a < 1e-3 || ll_b < 1e-3 {
+            out.push(cur);
+            continue;
+        }
+        let a = [la[0] / ll_a, la[1] / ll_a];
+        let b = [lb[0] / ll_b, lb[1] / ll_b];
+        // Ângulo entre as duas arestas que saem do vértice
+        let ang = (a[0] * b[0] + a[1] * b[1]).clamp(-1.0, 1.0).acos();
+        if ang < 0.02 || ang > PI - 0.02 {
+            out.push(cur); // aresta reta ou ponta de agulha: nada a arredondar
+            continue;
+        }
+        let tan_half = (ang * 0.5).tan();
+        // Quanto o arco "come" de cada aresta (no máximo metade, para os vizinhos também arredondarem)
+        let t = (r / tan_half).min(0.5 * ll_a.min(ll_b));
+        let r_eff = t * tan_half;
+        let p1 = [cur[0] + a[0] * t, cur[1] + a[1] * t];
+        let p2 = [cur[0] + b[0] * t, cur[1] + b[1] * t];
+        let bis = [a[0] + b[0], a[1] + b[1]];
+        let bl = len(bis).max(1e-6);
+        let dist = t / (ang * 0.5).cos(); // do vértice até o centro do arco
+        let c = [cur[0] + bis[0] / bl * dist, cur[1] + bis[1] / bl * dist];
+        let a1 = (p1[1] - c[1]).atan2(p1[0] - c[0]);
+        let a2 = (p2[1] - c[1]).atan2(p2[0] - c[0]);
+        let mut da = a2 - a1;
+        while da > PI {
+            da -= 2.0 * PI;
+        }
+        while da < -PI {
+            da += 2.0 * PI;
+        }
+        let steps = ((da.abs() / (PI / 18.0)).ceil() as usize).max(2);
+        for s in 0..=steps {
+            let a_s = a1 + da * (s as f32 / steps as f32);
+            out.push([c[0] + r_eff * a_s.cos(), c[1] + r_eff * a_s.sin()]);
+        }
+    }
+    out
+}
+
+fn in_tri(p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bool {
+    let s = |p1: [f32; 2], p2: [f32; 2], p3: [f32; 2]| {
+        (p1[0] - p3[0]) * (p2[1] - p3[1]) - (p2[0] - p3[0]) * (p1[1] - p3[1])
+    };
+    let (d1, d2, d3) = (s(p, a, b), s(p, b, c), s(p, c, a));
+    let neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+    let pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+    !(neg && pos)
+}
+
+/// Triangula um polígono simples (ear clipping). Usado pelo editor para preencher a forma.
+pub fn triangulate(pts: &[[f32; 2]]) -> Vec<[usize; 3]> {
+    let n = pts.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    let area: f32 = (0..n)
+        .map(|i| {
+            let (a, b) = (pts[i], pts[(i + 1) % n]);
+            a[0] * b[1] - b[0] * a[1]
+        })
+        .sum();
+    let mut idx: Vec<usize> = if area >= 0.0 { (0..n).collect() } else { (0..n).rev().collect() };
+    let mut tris = Vec::with_capacity(n);
+    let mut guard = 0;
+    while idx.len() > 3 && guard < 100_000 {
+        guard += 1;
+        let m = idx.len();
+        let mut clipped = false;
+        for k in 0..m {
+            let (ia, ib, ic) = (idx[(k + m - 1) % m], idx[k], idx[(k + 1) % m]);
+            let (a, b, c) = (pts[ia], pts[ib], pts[ic]);
+            let cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            if cross <= 1e-6 {
+                continue; // vértice côncavo ou degenerado
+            }
+            let blocked = idx
+                .iter()
+                .any(|&j| j != ia && j != ib && j != ic && in_tri(pts[j], a, b, c));
+            if blocked {
+                continue;
+            }
+            tris.push([ia, ib, ic]);
+            idx.remove(k);
+            clipped = true;
+            break;
+        }
+        if !clipped {
+            // Polígono com autointerseção: corta qualquer coisa para não travar
+            let m = idx.len();
+            tris.push([idx[m - 1], idx[0], idx[1]]);
+            idx.remove(0);
+        }
+    }
+    if idx.len() == 3 {
+        tris.push([idx[0], idx[1], idx[2]]);
+    }
+    tris
+}
+
 /// Grava os layouts embutidos em `layouts\` se ainda não existirem (nunca sobrescreve).
 pub fn ensure_defaults() {
     let dir = Layout::dir();
@@ -267,7 +415,7 @@ fn push(v: &mut Vec<KeyDef>, label: &str, code: u16, x: f32, y: f32, w: f32, h: 
     } else {
         (Some(code & 0xFF), code & EXT != 0, None)
     };
-    v.push(KeyDef { label: label.to_string(), scancode, extended, mouse, body: false, round: None, x, y, w, h });
+    v.push(KeyDef { label: label.to_string(), scancode, extended, mouse, body: false, round: None, poly: None, x, y, w, h });
 }
 
 /// Sequência de teclas 1x1 a partir de x0.
@@ -296,6 +444,7 @@ pub fn mouse_parts(x0: f32, y0: f32) -> Vec<KeyDef> {
         mouse: None,
         body: true,
         round: Some([1.0, 1.0, 1.6, 1.6]),
+        poly: None,
         x: x0,
         y: y0,
         w: 4.0,
