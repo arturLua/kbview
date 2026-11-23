@@ -8,7 +8,7 @@ struct VsIn {
     @builtin(vertex_index) vi: u32,
     @location(0) rect: vec4<f32>,          // x, y, w, h em pixels
     @location(1) color: vec4<f32>,         // preenchimento RGBA (não premultiplicado)
-    @location(2) radius: f32,
+    @location(2) radius: vec4<f32>,       // raios: sup-esq, sup-dir, inf-dir, inf-esq
     @location(3) border_color: vec4<f32>,  // borda RGBA (não premultiplicado)
     @location(4) border_w: f32,            // espessura em pixels (0 = sem borda)
 };
@@ -18,7 +18,7 @@ struct VsOut {
     @location(0) local: vec2<f32>,
     @location(1) hsize: vec2<f32>,
     @location(2) color: vec4<f32>,
-    @location(3) radius: f32,
+    @location(3) radius: vec4<f32>,
     @location(4) border_color: vec4<f32>,
     @location(5) border_w: f32,
 };
@@ -44,9 +44,13 @@ fn vs_main(v: VsIn) -> VsOut {
     return o;
 }
 
-fn sd_round_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
-    let q = abs(p) - b + vec2<f32>(r, r);
-    return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
+fn sd_round_box(p: vec2<f32>, b: vec2<f32>, r4: vec4<f32>) -> f32 {
+    // r4 = (sup-esq, sup-dir, inf-dir, inf-esq); y cresce para baixo
+    let rside = select(r4.xw, r4.yz, p.x > 0.0);   // (topo, base) do lado escolhido
+    let rr = select(rside.x, rside.y, p.y > 0.0);
+    let rc = min(rr, min(b.x, b.y));               // nunca maior que meia tecla
+    let q = abs(p) - b + vec2<f32>(rc, rc);
+    return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - rc;
 }
 
 @fragment

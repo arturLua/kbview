@@ -36,13 +36,13 @@ const ULW_ALPHA: u32 = 2;
 pub struct Quad {
     pub rect: [f32; 4],
     pub color: [f32; 4],
-    pub radius: f32,
+    pub radius: [f32; 4],
     pub border_color: [f32; 4],
     pub border_width: f32,
 }
 
 const ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
-    0 => Float32x4, 1 => Float32x4, 2 => Float32, 3 => Float32x4, 4 => Float32
+    0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32
 ];
 
 /// Texto já modelado (shaped) e posicionado; só a cor muda a cada frame.

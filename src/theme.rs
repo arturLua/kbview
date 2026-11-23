@@ -23,6 +23,7 @@ pub struct Theme {
     pub text_down: [f32; 4],
     pub border_up: [f32; 4],
     pub border_down: [f32; 4],
+    pub mouse_body: [f32; 4], // silhueta decorativa do mouse
 
     // Aparência
     pub corner_radius: f32,
@@ -51,6 +52,7 @@ impl Default for Theme {
             text_down: [1.00, 1.00, 1.00, 1.00],
             border_up: [0.45, 0.45, 0.52, 1.00],
             border_down: [0.70, 0.90, 1.00, 1.00],
+            mouse_body: [0.07, 0.07, 0.09, 0.75],
             corner_radius: 8.0,
             fade_ms: 80.0,
             border_width: 0.0,

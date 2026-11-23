@@ -51,7 +51,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use input::InputEvent;
-use layout::{Layout, ResolvedLayout, WHEEL_UP};
+use layout::{Layout, ResolvedLayout, BODY, WHEEL_UP};
 use overlay::{Overlay, Quad};
 use theme::Theme;
 
@@ -384,13 +384,24 @@ fn main() {
                             quads.push(Quad {
                                 rect: [0.0, 0.0, rl.width as f32, rl.height as f32],
                                 color: theme.background,
-                                radius: 14.0,
+                                radius: [14.0; 4],
                                 border_color: [0.0; 4],
                                 border_width: 0.0,
                             });
                         }
 
                         for (i, k) in rl.keys.iter().enumerate() {
+                            if k.code == BODY {
+                                text_colors.push([0.0; 4]); // mantém os índices alinhados com os labels
+                                quads.push(Quad {
+                                    rect: k.rect,
+                                    color: theme.mouse_body,
+                                    radius: k.radius.unwrap_or([theme.corner_radius; 4]),
+                                    border_color: [0.0; 4],
+                                    border_width: 0.0,
+                                });
+                                continue;
+                            }
                             let target = if down[k.code as usize] { 1.0 } else { 0.0 };
                             let l = &mut level[i];
                             let step = dt / fade;
@@ -406,7 +417,7 @@ fn main() {
                             quads.push(Quad {
                                 rect: k.rect,
                                 color: lerp4(theme.key_up, theme.key_down, *l),
-                                radius: theme.corner_radius,
+                                radius: k.radius.unwrap_or([theme.corner_radius; 4]),
                                 border_color: lerp4(theme.border_up, theme.border_down, *l),
                                 border_width: theme.border_width,
                             });

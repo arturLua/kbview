@@ -191,6 +191,12 @@ impl App {
                         Some("Opacidade 0% = transparente"),
                         &mut self.theme.background,
                     );
+                    st::color_row(
+                        ui,
+                        "Corpo do mouse",
+                        Some("Silhueta atrás dos botões do mouse"),
+                        &mut self.theme.mouse_body,
+                    );
                 });
         });
     }

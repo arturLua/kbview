@@ -12,6 +12,7 @@ pub const EXT: u16 = 0x100;
 pub const MOUSE_BASE: u16 = 0x200;
 pub const WHEEL_UP: u16 = MOUSE_BASE + 5;
 pub const WHEEL_DOWN: u16 = MOUSE_BASE + 6;
+pub const BODY: u16 = 0xFFFF; // "código" do corpo decorativo (nunca acende)
 
 /// A ordem tem que casar com os índices de botões em input.rs (left, right, middle, x1, x2).
 pub const MOUSE_NAMES: [&str; 7] = ["left", "right", "middle", "x1", "x2", "wheel_up", "wheel_down"];
@@ -78,6 +79,13 @@ pub struct KeyDef {
     pub extended: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mouse: Option<String>,
+    /// Elemento decorativo (não reage a nenhuma tecla), desenhado atrás dos botões.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub body: bool,
+    /// Raio de cada canto em unidades de tecla: [sup-esq, sup-dir, inf-dir, inf-esq].
+    /// None = usa o `corner_radius` do tema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<[f32; 4]>,
     pub x: f32,
     pub y: f32,
     #[serde(default = "one")]
@@ -104,6 +112,7 @@ pub struct Key {
     pub label: String,
     pub code: u16,
     pub rect: [f32; 4], // x, y, w, h em pixels
+    pub radius: Option<[f32; 4]>, // raios dos cantos em pixels
 }
 
 pub struct ResolvedLayout {
@@ -175,7 +184,9 @@ impl Layout {
         let (mut max_x, mut max_y) = (0.0f32, 0.0f32);
 
         for d in &self.keys {
-            let code = if let Some(m) = &d.mouse {
+            let code = if d.body {
+                BODY
+            } else if let Some(m) = &d.mouse {
                 match MOUSE_NAMES.iter().position(|n| n.eq_ignore_ascii_case(m)) {
                     Some(i) => MOUSE_BASE + i as u16,
                     None => continue,
@@ -198,6 +209,7 @@ impl Layout {
                     d.w * pitch - gap,
                     d.h * pitch - gap,
                 ],
+                radius: d.round.map(|r| r.map(|v| v * pitch)),
             });
             max_x = max_x.max(d.x + d.w);
             max_y = max_y.max(d.y + d.h);
@@ -255,7 +267,7 @@ fn push(v: &mut Vec<KeyDef>, label: &str, code: u16, x: f32, y: f32, w: f32, h: 
     } else {
         (Some(code & 0xFF), code & EXT != 0, None)
     };
-    v.push(KeyDef { label: label.to_string(), scancode, extended, mouse, x, y, w, h });
+    v.push(KeyDef { label: label.to_string(), scancode, extended, mouse, body: false, round: None, x, y, w, h });
 }
 
 /// Sequência de teclas 1x1 a partir de x0.
@@ -263,6 +275,43 @@ fn run(v: &mut Vec<KeyDef>, y: f32, x0: f32, items: &[(&str, u16)]) {
     for (i, (l, c)) in items.iter().enumerate() {
         push(v, l, *c, x0 + i as f32, y, 1.0, 1.0);
     }
+}
+
+/// `push` + cantos próprios.
+fn shaped(v: &mut Vec<KeyDef>, label: &str, code: u16, x: f32, y: f32, w: f32, h: f32, round: [f32; 4]) {
+    push(v, label, code, x, y, w, h);
+    if let Some(k) = v.last_mut() {
+        k.round = Some(round);
+    }
+}
+
+/// Desenho de um mouse a partir de (x0, y0): corpo + L/R + roda (3 segmentos) + X1/X2.
+/// Ocupa 4.0 x 5.0 unidades. A ordem importa: o corpo vem primeiro (fica por baixo).
+pub fn mouse_parts(x0: f32, y0: f32) -> Vec<KeyDef> {
+    let mut v = Vec::new();
+    v.push(KeyDef {
+        label: String::new(),
+        scancode: None,
+        extended: false,
+        mouse: None,
+        body: true,
+        round: Some([1.0, 1.0, 1.6, 1.6]),
+        x: x0,
+        y: y0,
+        w: 4.0,
+        h: 5.0,
+    });
+    let s = 0.1_f32;
+    shaped(&mut v, "L", MOUSE_BASE, x0 + 0.15, y0 + 0.15, 1.65, 2.1, [0.85, s, s, s]);
+    shaped(&mut v, "R", MOUSE_BASE + 1, x0 + 2.2, y0 + 0.15, 1.65, 2.1, [s, 0.85, s, s]);
+    // roda: uma pílula dividida em ^ / M / v
+    shaped(&mut v, "^", WHEEL_UP, x0 + 1.8, y0 + 0.35, 0.4, 0.6, [0.2, 0.2, 0.05, 0.05]);
+    shaped(&mut v, "M", MOUSE_BASE + 2, x0 + 1.8, y0 + 0.95, 0.4, 0.6, [0.05; 4]);
+    shaped(&mut v, "v", WHEEL_DOWN, x0 + 1.8, y0 + 1.55, 0.4, 0.6, [0.05, 0.05, 0.2, 0.2]);
+    // botões laterais
+    shaped(&mut v, "X1", MOUSE_BASE + 3, x0 + 0.15, y0 + 2.6, 0.7, 0.7, [s; 4]);
+    shaped(&mut v, "X2", MOUSE_BASE + 4, x0 + 0.15, y0 + 3.4, 0.7, 0.7, [s; 4]);
+    v
 }
 
 pub fn abnt2() -> Layout {
@@ -343,12 +392,8 @@ pub fn abnt2() -> Layout {
     push(&mut v, "Down", 0x50 | EXT, 16.5, 5.25, 1.0, 1.0);
     push(&mut v, "Right", 0x4D | EXT, 17.5, 5.25, 1.0, 1.0);
 
-    // Mouse (botões + roda)
-    push(&mut v, "L", MOUSE_BASE, 19.5, 1.25, 1.0, 1.5);
-    push(&mut v, "M", MOUSE_BASE + 2, 20.5, 1.25, 0.5, 1.5);
-    push(&mut v, "R", MOUSE_BASE + 1, 21.0, 1.25, 1.0, 1.5);
-    push(&mut v, "^", WHEEL_UP, 20.5, 2.75, 0.5, 0.75);
-    push(&mut v, "v", WHEEL_DOWN, 20.5, 3.5, 0.5, 0.75);
+    // Mouse (desenho completo: corpo + botões + roda)
+    v.extend(mouse_parts(19.5, 1.25));
 
     Layout { name: "ABNT2 completo".into(), pitch: 48.0, gap: 4.0, margin: 8.0, keys: v }
 }
@@ -373,11 +418,8 @@ pub fn jogos() -> Layout {
     push(&mut v, "Down", 0x50 | EXT, 9.0, 3.0, 1.0, 1.0);
     push(&mut v, "Right", 0x4D | EXT, 10.0, 3.0, 1.0, 1.0);
 
-    // Mouse: botão esquerdo, roda (cima/baixo), botão direito
-    push(&mut v, "L", MOUSE_BASE, 12.0, 0.0, 1.0, 1.5);
-    push(&mut v, "^", WHEEL_UP, 13.0, 0.0, 0.5, 0.75);
-    push(&mut v, "v", WHEEL_DOWN, 13.0, 0.75, 0.5, 0.75);
-    push(&mut v, "R", MOUSE_BASE + 1, 13.5, 0.0, 1.0, 1.5);
+    // Mouse (desenho completo)
+    v.extend(mouse_parts(12.0, 0.0));
 
     Layout { name: "Jogos".into(), pitch: 48.0, gap: 4.0, margin: 8.0, keys: v }
 }
