@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, vec2, Align2, Color32, FontId, Key, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2};
 
+use serde::{Deserialize, Serialize};
+
 use crate::layout::{self, KeyDef, Layout};
 use crate::theme::Theme;
 use crate::ui_style as st;
@@ -117,6 +119,34 @@ fn rect_to_poly(round: [f32; 4]) -> Vec<[f32; 3]> {
     vec![[0.0, 0.0, round[0]], [1.0, 0.0, round[1]], [1.0, 1.0, round[2]], [0.0, 1.0, round[3]]]
 }
 
+/// Espelha a forma da tecla dentro do próprio retângulo (horizontal: esquerda <-> direita;
+/// vertical: cima <-> baixo). A posição e o tamanho da tecla não mudam.
+fn flip_key(k: &mut KeyDef, horizontal: bool) {
+    if let Some(v) = k.poly.as_mut() {
+        for q in v.iter_mut() {
+            if horizontal {
+                q[0] = 1.0 - q[0];
+            } else {
+                q[1] = 1.0 - q[1];
+            }
+        }
+    }
+    // Cantos do retângulo na ordem [sup-esq, sup-dir, inf-dir, inf-esq]
+    if let Some(r) = k.round.as_mut() {
+        *r = if horizontal { [r[1], r[0], r[3], r[2]] } else { [r[3], r[2], r[1], r[0]] };
+    }
+}
+
+/// Formato do que vai para a área de transferência do sistema ao copiar teclas.
+#[derive(Serialize, Deserialize)]
+struct ClipPayload {
+    kbview_keys: Vec<KeyDef>,
+}
+
+fn payload_json(keys: &[KeyDef]) -> Option<String> {
+    serde_json::to_string(&ClipPayload { kbview_keys: keys.to_vec() }).ok()
+}
+
 struct Drag {
     idx: usize,
     mode: DragMode,
@@ -142,6 +172,15 @@ pub struct Editor {
     show_adv: bool,     // opções avançadas da tecla selecionada
     theme_radius: f32,  // corner_radius do tema (px): raio das teclas sem "cantos próprios"
     sel_vertex: Option<usize>, // vértice selecionado (teclas de formato livre)
+    // Histórico (desfazer/refazer): `committed` é o último estado já registrado
+    committed: Option<Layout>,
+    undo_stack: Vec<Layout>,
+    redo_stack: Vec<Layout>,
+    change_at: Option<Instant>, // quando a mudança ainda não registrada começou
+    // Copiar/colar
+    clipboard: Vec<KeyDef>,
+    paste_n: u32,                  // colagens seguidas sem ponteiro: cada uma desloca mais
+    hover_units: Option<[f32; 2]>, // ponteiro sobre o canvas, em unidades de tecla
 }
 
 fn sanitize(name: &str) -> String {
@@ -294,6 +333,13 @@ impl Editor {
             show_adv: false,
             theme_radius: 8.0,
             sel_vertex: None,
+            committed: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            change_at: None,
+            clipboard: Vec::new(),
+            paste_n: 0,
+            hover_units: None,
         }
     }
 
@@ -331,6 +377,191 @@ impl Editor {
                 self.error = Some(e);
             }
         }
+        // Cada layout tem o seu histórico
+        self.committed = self.layout.clone();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.change_at = None;
+    }
+
+    // ------------------------------------------------------------ histórico
+
+    /// Fecha um ponto de controle: o que mudou desde o último vira um passo do "desfazer".
+    fn commit_now(&mut self) {
+        let Some(l) = self.layout.clone() else { return };
+        if self.committed.as_ref() == Some(&l) {
+            return;
+        }
+        if let Some(old) = self.committed.replace(l) {
+            self.undo_stack.push(old);
+            if self.undo_stack.len() > 100 {
+                self.undo_stack.remove(0);
+            }
+        }
+        self.redo_stack.clear();
+        self.change_at = None;
+    }
+
+    /// Chamado a cada quadro: registra a mudança quando o usuário termina o gesto (soltou o
+    /// mouse) e a edição "assentou" por 300 ms. Um arrasto inteiro vira um único passo.
+    fn track_history(&mut self, ctx: &egui::Context) {
+        if self.layout.is_none() || self.committed.as_ref() == self.layout.as_ref() {
+            self.change_at = None;
+            return;
+        }
+        if ctx.input(|i| i.pointer.any_down()) {
+            self.change_at = Some(Instant::now()); // ainda arrastando
+            return;
+        }
+        let since = *self.change_at.get_or_insert_with(Instant::now);
+        if since.elapsed() >= Duration::from_millis(300) {
+            self.commit_now();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn undo(&mut self) {
+        self.commit_now(); // se há mudança pendente, ela vira o passo a desfazer
+        if let Some(prev) = self.undo_stack.pop() {
+            if let Some(cur) = self.committed.replace(prev.clone()) {
+                self.redo_stack.push(cur);
+            }
+            self.layout = Some(prev);
+            self.after_history_jump();
+        }
+    }
+
+    fn redo(&mut self) {
+        self.commit_now();
+        if let Some(next) = self.redo_stack.pop() {
+            if let Some(cur) = self.committed.replace(next.clone()) {
+                self.undo_stack.push(cur);
+            }
+            self.layout = Some(next);
+            self.after_history_jump();
+        }
+    }
+
+    fn after_history_jump(&mut self) {
+        self.drag = None;
+        self.sel_vertex = None;
+        self.change_at = None;
+        let n = self.layout.as_ref().map_or(0, |l| l.keys.len());
+        if self.selected.map_or(false, |s| s >= n) {
+            self.selected = None;
+        }
+    }
+
+    // ------------------------------------------------------------ copiar / colar
+
+    /// Copia a tecla selecionada (com a forma) para a área de transferência do sistema, em
+    /// JSON, e guarda também uma cópia interna (usada pelo menu "Colar").
+    fn copy_selected(&mut self, ctx: &egui::Context) {
+        let key = match (self.layout.as_ref(), self.selected) {
+            (Some(l), Some(s)) if s < l.keys.len() => l.keys[s].clone(),
+            _ => return,
+        };
+        self.clipboard = vec![key];
+        self.paste_n = 0;
+        if let Some(json) = payload_json(&self.clipboard) {
+            ctx.output_mut(|o| o.copied_text = json);
+        }
+    }
+
+    fn remove_selected(&mut self) {
+        if let (Some(l), Some(s)) = (self.layout.as_mut(), self.selected) {
+            if s < l.keys.len() {
+                l.keys.remove(s);
+            }
+        }
+        self.selected = None;
+        self.sel_vertex = None;
+    }
+
+    /// Cola as teclas: centradas no ponteiro (se ele está sobre o canvas) ou, senão,
+    /// deslocadas um pouco da posição original.
+    fn paste_keys(&mut self, mut keys: Vec<KeyDef>) {
+        if keys.is_empty() {
+            return;
+        }
+        let snap = self.snap;
+        let hover = self.hover_units;
+        let Some(l) = self.layout.as_mut() else { return };
+
+        // Caixa que envolve tudo o que está sendo colado
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for k in &keys {
+            x0 = x0.min(k.x);
+            y0 = y0.min(k.y);
+            x1 = x1.max(k.x + k.w);
+            y1 = y1.max(k.y + k.h);
+        }
+        let (tx, ty) = match hover {
+            Some([hx, hy]) => {
+                let sn = |v: f32| if snap > 0.0 { (v / snap).round() * snap } else { v };
+                self.paste_n = 0;
+                (sn(hx - (x1 - x0) / 2.0), sn(hy - (y1 - y0) / 2.0))
+            }
+            None => {
+                self.paste_n += 1;
+                let o = 0.5 * self.paste_n as f32;
+                (x0 + o, y0 + o)
+            }
+        };
+        let (dx, dy) = (tx.max(0.0) - x0, ty.max(0.0) - y0);
+        for k in keys.iter_mut() {
+            k.x = (k.x + dx).max(0.0);
+            k.y = (k.y + dy).max(0.0);
+        }
+        let n = keys.len();
+        let first = l.keys.len();
+        l.keys.extend(keys);
+        self.selected = Some(first + n - 1);
+        self.sel_vertex = None;
+    }
+
+    /// Atalhos: Ctrl+Z desfaz, Ctrl+Y (ou Ctrl+Shift+Z) refaz, Ctrl+C/Ctrl+X/Ctrl+V.
+    /// Não age enquanto um campo de texto está em foco (ele tem o seu próprio desfazer).
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let (undo, redo, copy, cut, paste) = ctx.input(|i| {
+            let z = i.key_pressed(Key::Z) && i.modifiers.command;
+            let y = i.key_pressed(Key::Y) && i.modifiers.command;
+            let (mut copy, mut cut) = (false, false);
+            let mut paste: Option<String> = None;
+            // O egui converte Ctrl+C/X/V em eventos próprios (não em Key)
+            for e in &i.events {
+                match e {
+                    egui::Event::Copy => copy = true,
+                    egui::Event::Cut => cut = true,
+                    egui::Event::Paste(t) => paste = Some(t.clone()),
+                    _ => {}
+                }
+            }
+            (z && !i.modifiers.shift, y || (z && i.modifiers.shift), copy, cut, paste)
+        });
+        if undo {
+            self.undo();
+        }
+        if redo {
+            self.redo();
+        }
+        if copy || cut {
+            self.copy_selected(ctx);
+            if cut {
+                self.remove_selected();
+            }
+        }
+        if let Some(text) = paste {
+            // Só cola se for texto copiado pelo kbview; qualquer outro texto é ignorado
+            if let Ok(p) = serde_json::from_str::<ClipPayload>(&text) {
+                self.clipboard = p.kbview_keys.clone();
+                self.paste_keys(p.kbview_keys);
+            }
+        }
     }
 
     fn builtin(&self) -> Option<Layout> {
@@ -355,6 +586,7 @@ impl Editor {
             self.load(&name);
         }
 
+        self.shortcuts(ui.ctx());
         self.theme_radius = theme.corner_radius;
         self.top_bar(ui, theme, status, layouts);
         self.copy_row(ui, theme, status, layouts);
@@ -380,7 +612,7 @@ impl Editor {
 
         // ---- Canvas (reserva espaço para o painel da tecla selecionada) ----
         let extra = if self.selected.is_some() && self.show_adv { 90.0 } else { 0.0 };
-        let canvas_h = (ui.available_height() - 210.0 - extra).clamp(150.0, 520.0);
+        let canvas_h = (ui.available_height() - 240.0 - extra).clamp(150.0, 520.0);
         egui::ScrollArea::both()
             .id_source("canvas_scroll")
             .max_height(canvas_h)
@@ -391,6 +623,7 @@ impl Editor {
         // ---- Tecla selecionada ----
         self.properties(ui);
 
+        self.track_history(ui.ctx());
         self.autosave(ui.ctx(), status);
     }
 
@@ -403,6 +636,9 @@ impl Editor {
         layouts: &mut Vec<String>,
     ) {
         let builtin = self.builtin();
+        let can_undo = !self.undo_stack.is_empty() || self.committed.as_ref() != self.layout.as_ref();
+        let can_redo = !self.redo_stack.is_empty();
+        let (mut do_undo, mut do_redo) = (false, false);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Layout:").color(st::TEXT_DIM));
             egui::ComboBox::from_id_source("layout")
@@ -415,6 +651,17 @@ impl Editor {
                         }
                     }
                 });
+
+            if ui.add_enabled(can_undo, egui::Button::new("Desfazer")).on_hover_text("Ctrl+Z").clicked() {
+                do_undo = true;
+            }
+            if ui
+                .add_enabled(can_redo, egui::Button::new("Refazer"))
+                .on_hover_text("Ctrl+Y (ou Ctrl+Shift+Z)")
+                .clicked()
+            {
+                do_redo = true;
+            }
 
             ui.menu_button("Mais...", |ui| {
                 if ui.button("Criar cópia deste layout...").clicked() {
@@ -449,6 +696,12 @@ impl Editor {
             });
         });
         ui.add_space(4.0);
+        if do_undo {
+            self.undo();
+        }
+        if do_redo {
+            self.redo();
+        }
     }
 
     /// Linha que aparece só quando se pede "Criar cópia".
@@ -541,11 +794,17 @@ impl Editor {
     fn toolbar(&mut self, ui: &mut egui::Ui, new_x: f32) {
         let mut add: Option<KeyDef> = None;
         let mut add_many: Option<Vec<KeyDef>> = None;
+        let mut paste_req = false;
 
         ui.horizontal(|ui| {
             ui.menu_button("+ Adicionar", |ui| {
                 if ui.button("Mouse completo (desenho)").clicked() {
                     add_many = Some(layout::mouse_parts(new_x, 0.0));
+                    ui.close_menu();
+                }
+                let can_paste = !self.clipboard.is_empty();
+                if ui.add_enabled(can_paste, egui::Button::new("Colar tecla copiada (Ctrl+V)")).clicked() {
+                    paste_req = true;
                     ui.close_menu();
                 }
                 ui.separator();
@@ -565,6 +824,10 @@ impl Editor {
         });
         ui.add_space(4.0);
 
+        if paste_req {
+            let ks = self.clipboard.clone();
+            self.paste_keys(ks);
+        }
         if let Some(k) = add {
             if let Some(l) = self.layout.as_mut() {
                 l.keys.push(k);
@@ -596,6 +859,13 @@ impl Editor {
         let size = vec2((content.x + 40.0).max(avail.x), (content.y + 40.0).max(avail.y));
         let (resp, painter) = ui.allocate_painter(size, Sense::click_and_drag());
         let origin = resp.rect.min + vec2(10.0, 10.0);
+        // Para "colar": onde o ponteiro está, em unidades de tecla (None se fora do canvas)
+        self.hover_units = resp.hover_pos().map(|p| {
+            [
+                (((p.x - origin.x) / zoom - margin) / pitch).max(0.0),
+                (((p.y - origin.y) / zoom - margin) / pitch).max(0.0),
+            ]
+        });
 
         let rect_of = move |k: &KeyDef| {
             Rect::from_min_size(
@@ -1104,7 +1374,7 @@ impl Editor {
         let Some(layout) = self.layout.as_mut() else { return };
         let Some(i) = self.selected.filter(|&i| i < layout.keys.len()) else {
             ui.label(
-                RichText::new("Clique numa tecla para editar. Arraste para mover e puxe o canto para redimensionar. Delete remove.")
+                RichText::new("Clique numa tecla para editar. Arraste para mover e puxe os cantos para redimensionar. Delete remove. Ctrl+C / Ctrl+V copia e cola a tecla (com a forma); Ctrl+Z desfaz.")
                     .small()
                     .color(st::TEXT_DIM),
             );
@@ -1114,6 +1384,7 @@ impl Editor {
         let mut pick: Option<Pick> = None;
         let mut remove = false;
         let mut dup = false;
+        let (mut copy_req, mut flip_h, mut flip_v) = (false, false, false);
         let catalog = &self.catalog;
         let filter = &mut self.key_filter;
         let show_adv = &mut self.show_adv;
@@ -1146,14 +1417,6 @@ impl Editor {
                         k.poly = if free { Some(rect_to_poly(k.round.unwrap_or([def_r; 4]))) } else { None };
                         reset_vertex = true;
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Remover").clicked() {
-                            remove = true;
-                        }
-                        if ui.button("Duplicar").clicked() {
-                            dup = true;
-                        }
-                    });
                 });
 
                 // ---- Linha 2: posição e tamanho ----
@@ -1166,6 +1429,35 @@ impl Editor {
                     ui.add(egui::DragValue::new(&mut k.w).speed(0.05).clamp_range(0.25..=30.0).fixed_decimals(2));
                     ui.label("Altura:");
                     ui.add(egui::DragValue::new(&mut k.h).speed(0.05).clamp_range(0.25..=30.0).fixed_decimals(2));
+                });
+
+                // ---- Linha 3: ações ----
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Copiar").on_hover_text("Ctrl+C. Cola com Ctrl+V, levando a forma junto").clicked() {
+                        copy_req = true;
+                    }
+                    if ui.button("Duplicar").clicked() {
+                        dup = true;
+                    }
+                    if ui.button("Remover").clicked() {
+                        remove = true;
+                    }
+                    ui.separator();
+                    if ui
+                        .button("Espelhar H")
+                        .on_hover_text("Espelha a forma na horizontal (esquerda e direita)")
+                        .clicked()
+                    {
+                        flip_h = true;
+                    }
+                    if ui
+                        .button("Espelhar V")
+                        .on_hover_text("Espelha a forma na vertical (cima e baixo)")
+                        .clicked()
+                    {
+                        flip_v = true;
+                    }
+                    ui.separator();
                     if ui.selectable_label(*show_adv, "Avançado").clicked() {
                         *show_adv = !*show_adv;
                     }
@@ -1215,6 +1507,19 @@ impl Editor {
 
         if reset_vertex {
             self.sel_vertex = None;
+        }
+        if flip_h {
+            flip_key(&mut layout.keys[i], true);
+        }
+        if flip_v {
+            flip_key(&mut layout.keys[i], false);
+        }
+        if copy_req {
+            self.clipboard = vec![layout.keys[i].clone()];
+            self.paste_n = 0;
+            if let Some(json) = payload_json(&self.clipboard) {
+                ui.ctx().output_mut(|o| o.copied_text = json);
+            }
         }
 
         if let Some(p) = pick {
