@@ -31,6 +31,9 @@ pub struct Theme {
     pub corner_radius: f32,
     pub fade_ms: f32,
     pub border_width: f32, // espessura da borda em pixels (0 = sem borda)
+    /// Espessura da borda com a tecla pressionada (None = igual à da tecla solta).
+    /// Mais grossa que a solta dá impressão de profundidade.
+    pub border_width_down: Option<f32>,
 
     // Posição do overlay (pixels físicos, canto superior esquerdo)
     pub pos_x: i32,
@@ -64,6 +67,7 @@ impl Default for Theme {
             corner_radius: 8.0,
             fade_ms: 80.0,
             border_width: 0.0,
+            border_width_down: None,
             pos_x: 100,
             pos_y: 100,
             locked: false,
@@ -106,6 +110,7 @@ impl Theme {
         self.mouse_body = c(54, 52, 88);
         self.background = [0.0, 0.0, 0.0, 0.0];
         self.border_width = 3.0;
+        self.border_width_down = None;
         self.corner_radius = 0.0;
     }
 

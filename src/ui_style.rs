@@ -269,13 +269,14 @@ fn draw_key(
     center: Pos2,
     fill: [f32; 4],
     border: [f32; 4],
+    border_w: f32,
     text: [f32; 4],
     caption: &str,
 ) {
     let key = 56.0_f32;
     let r = Rect::from_center_size(center, vec2(key, key));
     let radius = t.corner_radius.clamp(0.0, key / 2.0);
-    let bw = t.border_width.clamp(0.0, key / 2.0);
+    let bw = border_w.clamp(0.0, key / 2.0);
 
     if bw > 0.0 {
         // No overlay a borda SUBSTITUI o preenchimento na faixa externa (não fica por cima dele).
@@ -344,6 +345,7 @@ pub fn key_preview(ui: &mut egui::Ui, t: &Theme, backdrop: u8) {
         pos2(rect.center().x - 80.0, cy),
         t.key_up,
         t.border_up,
+        t.border_width,
         t.text_up,
         "solta",
     );
@@ -353,6 +355,7 @@ pub fn key_preview(ui: &mut egui::Ui, t: &Theme, backdrop: u8) {
         pos2(rect.center().x + 80.0, cy),
         t.key_down,
         t.border_down,
+        t.border_width_down.unwrap_or(t.border_width),
         t.text_down,
         "pressionada",
     );

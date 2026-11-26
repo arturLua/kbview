@@ -552,7 +552,9 @@ fn main() {
                                 color: lerp4(fill_up, fill_down, *l),
                                 radius: k.radius.unwrap_or([theme.corner_radius; 4]),
                                 border_color: lerp4(theme.border_up, theme.border_down, *l),
-                                border_width: theme.border_width,
+                                // Espessura: de `border_width` (solta) até `border_width_down` (pressionada)
+                                border_width: theme.border_width
+                                    + (theme.border_width_down.unwrap_or(theme.border_width) - theme.border_width) * *l,
                                 poly: qpoly,
                             });
                         }

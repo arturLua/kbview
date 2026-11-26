@@ -294,6 +294,21 @@ impl App {
                             .suffix(" px"),
                     );
                     ui.end_row();
+
+                    st::setting_label(ui, "Borda ao pressionar", Some("Mais grossa que a de cima dá impressão de profundidade"));
+                    ui.horizontal(|ui| {
+                        let mut down = self.theme.border_width_down.unwrap_or(self.theme.border_width);
+                        if ui
+                            .add(egui::Slider::new(&mut down, 0.0_f32..=12.0_f32).step_by(0.5).suffix(" px"))
+                            .changed()
+                        {
+                            self.theme.border_width_down = Some(down);
+                        }
+                        if ui.small_button("Igual à solta").clicked() {
+                            self.theme.border_width_down = None;
+                        }
+                    });
+                    ui.end_row();
                 });
         });
 
