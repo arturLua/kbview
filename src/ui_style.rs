@@ -156,7 +156,7 @@ fn to_u8(v: f32) -> u8 {
 /// Amostra de cor: a cor INTEIRA (com a opacidade real) sobre um xadrez sutil. Ao clicar abre o
 /// seletor. O tema guarda valores sRGB "crus" (os mesmos que o overlay escreve), então a amostra
 /// usa a mesma conta do overlay e o seletor converte de/para Color32 do jeito que o egui espera.
-fn color_swatch(ui: &mut egui::Ui, id: egui::Id, c: &mut [f32; 4]) {
+pub fn color_swatch(ui: &mut egui::Ui, id: egui::Id, c: &mut [f32; 4]) {
     let (rect, resp) = ui.allocate_exact_size(vec2(58.0, 28.0), Sense::click());
     let p = ui.painter_at(rect);
     let rounding = Rounding::same(5.0);

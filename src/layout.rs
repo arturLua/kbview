@@ -67,6 +67,22 @@ fn ser_scancode<S: Serializer>(v: &Option<u16>, s: S) -> Result<S::Ok, S::Error>
     }
 }
 
+/// Ajustes próprios de uma tecla. Só o tamanho do texto: as cores, a borda e os cantos vêm do
+/// tema (aba Cores). Layouts antigos que gravaram cores por tecla continuam carregando; esses
+/// campos são ignorados.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+pub struct KeyStyle {
+    /// Multiplica o tamanho da fonte do tema (1.0 = igual).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_scale: Option<f32>,
+}
+
+impl KeyStyle {
+    pub fn is_empty(&self) -> bool {
+        *self == KeyStyle::default()
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct KeyDef {
     pub label: String,
@@ -92,6 +108,9 @@ pub struct KeyDef {
     /// raio em unidades de tecla (0 = ponta viva). Quando existe, substitui o retângulo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poly: Option<Vec<[f32; 3]>>,
+    /// Cores/texto próprios (vazio = usa o tema).
+    #[serde(default, skip_serializing_if = "KeyStyle::is_empty")]
+    pub style: KeyStyle,
     pub x: f32,
     pub y: f32,
     #[serde(default = "one")]
@@ -120,6 +139,7 @@ pub struct Key {
     pub rect: [f32; 4], // x, y, w, h em pixels
     pub radius: Option<[f32; 4]>, // raios dos cantos em pixels
     pub poly: Option<(u32, u32)>, // trecho de `ResolvedLayout::points` com o contorno
+    pub style: KeyStyle,
 }
 
 pub struct ResolvedLayout {
@@ -235,6 +255,7 @@ impl Layout {
                 rect,
                 radius: d.round.map(|r| r.map(|v| v * pitch)),
                 poly,
+                style: d.style,
             });
             max_x = max_x.max(d.x + d.w);
             max_y = max_y.max(d.y + d.h);
@@ -396,7 +417,7 @@ pub fn triangulate(pts: &[[f32; 2]]) -> Vec<[usize; 3]> {
 pub fn ensure_defaults() {
     let dir = Layout::dir();
     let _ = std::fs::create_dir_all(&dir);
-    for (file, layout) in [("abnt2-completo", abnt2()), ("jogos", jogos())] {
+    for (file, layout) in [("abnt2-completo", abnt2()), ("jogos", jogos()), ("nohboard", nohboard())] {
         let p = dir.join(format!("{file}.json"));
         if !p.exists() {
             let _ = std::fs::write(p, layout.to_json_string());
@@ -415,7 +436,7 @@ fn push(v: &mut Vec<KeyDef>, label: &str, code: u16, x: f32, y: f32, w: f32, h: 
     } else {
         (Some(code & 0xFF), code & EXT != 0, None)
     };
-    v.push(KeyDef { label: label.to_string(), scancode, extended, mouse, body: false, round: None, poly: None, x, y, w, h });
+    v.push(KeyDef { label: label.to_string(), scancode, extended, mouse, body: false, round: None, poly: None, style: KeyStyle::default(), x, y, w, h });
 }
 
 /// Sequência de teclas 1x1 a partir de x0.
@@ -445,6 +466,7 @@ pub fn mouse_parts(x0: f32, y0: f32) -> Vec<KeyDef> {
         body: true,
         round: Some([1.0, 1.0, 1.6, 1.6]),
         poly: None,
+        style: KeyStyle::default(),
         x: x0,
         y: y0,
         w: 4.0,
@@ -571,6 +593,110 @@ pub fn jogos() -> Layout {
     v.extend(mouse_parts(12.0, 0.0));
 
     Layout { name: "Jogos".into(), pitch: 48.0, gap: 4.0, margin: 8.0, keys: v }
+}
+
+// ----------------------------------------------------------------------------------------
+// Layout "Estilo NohBoard": só a geometria, com medidas tiradas de uma imagem de referência
+// (pitch 48, espaço 1, margem 2). O mouse é feito de polígonos. As cores vêm do tema: na aba
+// Cores, o botão "Estilo NohBoard" aplica o visual da referência.
+// ----------------------------------------------------------------------------------------
+
+/// Tecla retangular com o seu ajuste (tamanho do texto).
+fn nb_key(v: &mut Vec<KeyDef>, style: KeyStyle, label: &str, code: u16, x: f32, y: f32, w: f32, h: f32) {
+    push(v, label, code, x, y, w, h);
+    if let Some(k) = v.last_mut() {
+        k.style = style;
+    }
+}
+
+/// Elemento do mouse como polígono, a partir de pontos em pixels da imagem de referência.
+/// `code`: Some(botão do mouse) ou None para o corpo decorativo.
+fn nb_poly(v: &mut Vec<KeyDef>, style: KeyStyle, code: Option<u16>, pts: &[[f32; 2]]) {
+    let (pitch, margin, gap) = (48.0_f32, 2.0_f32, 1.0_f32);
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for p in pts {
+        x0 = x0.min(p[0]);
+        y0 = y0.min(p[1]);
+        x1 = x1.max(p[0]);
+        y1 = y1.max(p[1]);
+    }
+    let (dx, dy) = ((x1 - x0).max(1.0), (y1 - y0).max(1.0));
+    let verts: Vec<[f32; 3]> = pts.iter().map(|p| [(p[0] - x0) / dx, (p[1] - y0) / dy, 0.0]).collect();
+    // No eixo y a origem da imagem é 1 (a primeira fileira de teclas começa em y = 1)
+    let (x, y, w, h) = ((x0 - margin) / pitch, (y0 - 1.0) / pitch, (dx + gap) / pitch, (dy + gap) / pitch);
+    match code {
+        Some(c) => push(v, "", c, x, y, w, h),
+        None => v.push(KeyDef {
+            label: String::new(),
+            scancode: None,
+            extended: false,
+            mouse: None,
+            body: true,
+            round: None,
+            poly: None,
+            style: KeyStyle::default(),
+            x,
+            y,
+            w,
+            h,
+        }),
+    }
+    if let Some(k) = v.last_mut() {
+        k.poly = Some(verts);
+        k.style = style;
+    }
+}
+
+pub fn nohboard() -> Layout {
+    let none = KeyStyle::default();
+    // Setas: o triângulo é desenhado com metade do tamanho do texto
+    let arrow = KeyStyle { font_scale: Some(0.5) };
+
+    let mut v = Vec::new();
+    let h = 0.875;
+    let (r0, r1, r2, r3) = (0.0, 0.875, 1.75, 2.625);
+
+    nb_key(&mut v, none, "TAB", 0x0F, 0.0, r0, 1.8, h);
+    for (i, (l, c)) in [("Q", 0x10u16), ("W", 0x11), ("E", 0x12), ("R", 0x13)].iter().enumerate() {
+        nb_key(&mut v, none, l, *c, 1.8 + i as f32, r0, 1.0, h);
+    }
+    nb_key(&mut v, none, "ESC", 0x01, 5.8, r0, 1.0, h);
+
+    nb_key(&mut v, none, "SHIFT", 0x2A, 0.0, r1, 1.8, h);
+    for (i, (l, c)) in [("A", 0x1Eu16), ("S", 0x1F), ("D", 0x20), ("F", 0x21), ("G", 0x22)].iter().enumerate() {
+        nb_key(&mut v, none, l, *c, 1.8 + i as f32, r1, 1.0, h);
+    }
+
+    nb_key(&mut v, none, "CTRL", 0x1D, 0.0, r2, 1.8, h);
+    nb_key(&mut v, none, "X", 0x2D, 1.8, r2, 1.0, h);
+    nb_key(&mut v, arrow, "\u{25C4}", 0x4B | EXT, 2.8, r2, 1.0, h);
+    nb_key(&mut v, arrow, "\u{25BA}", 0x4D | EXT, 3.8, r2, 1.0, h);
+    nb_key(&mut v, arrow, "\u{25B2}", 0x48 | EXT, 4.8, r2, 1.0, h);
+    nb_key(&mut v, arrow, "\u{25BC}", 0x50 | EXT, 5.8, r2, 1.0, h);
+
+    nb_key(&mut v, none, "ALT", 0x38, 0.0, r3, 1.8, h);
+    nb_key(&mut v, none, "SPACE", 0x39, 1.8, r3, 5.0, h);
+
+    // Mouse (pixels da imagem de referência). O corpo vem primeiro: fica por baixo.
+    nb_poly(
+        &mut v,
+        none,
+        None,
+        &[
+            [377.0, 1.0], [349.0, 11.0], [339.0, 54.0], [339.0, 141.0], [368.0, 163.0],
+            [414.0, 163.0], [443.0, 141.0], [443.0, 54.0], [433.0, 11.0], [405.0, 1.0],
+        ],
+    );
+    nb_poly(&mut v, none, Some(MOUSE_BASE), &[[377.0, 1.0], [349.0, 11.0], [339.0, 54.0], [377.0, 54.0]]);
+    nb_poly(&mut v, none, Some(MOUSE_BASE + 1), &[[405.0, 1.0], [433.0, 11.0], [443.0, 54.0], [405.0, 54.0]]);
+    // Roda: duas metades que se alargam em direção ao centro
+    nb_poly(&mut v, none, Some(WHEEL_UP), &[[381.0, 2.0], [401.0, 2.0], [404.0, 26.0], [378.0, 26.0]]);
+    nb_poly(&mut v, none, Some(WHEEL_DOWN), &[[378.0, 27.0], [404.0, 27.0], [401.0, 50.0], [381.0, 50.0]]);
+    // Botões laterais: o de cima é "avançar" (X2), o de baixo é "voltar" (X1)
+    nb_poly(&mut v, none, Some(MOUSE_BASE + 4), &[[335.0, 55.0], [346.0, 55.0], [346.0, 95.0], [335.0, 95.0]]);
+    nb_poly(&mut v, none, Some(MOUSE_BASE + 3), &[[335.0, 96.0], [346.0, 96.0], [346.0, 136.0], [335.0, 136.0]]);
+
+    Layout { name: "Estilo NohBoard".into(), pitch: 48.0, gap: 1.0, margin: 2.0, keys: v }
 }
 
 /// Teclas que o editor oferece para escolher: (rótulo, scancode, estendida).

@@ -175,7 +175,7 @@ fn apply_layout(overlay: &mut Overlay, rl: &ResolvedLayout, level: &mut Vec<f32>
     overlay.set_labels(
         &rl.keys
             .iter()
-            .map(|k| (k.label.as_str(), k.rect))
+            .map(|k| (k.label.as_str(), k.rect, k.style.font_scale.unwrap_or(1.0)))
             .collect::<Vec<_>>(),
     );
     level.clear();
@@ -522,8 +522,8 @@ fn main() {
                                     rect: qrect,
                                     color: theme.mouse_body,
                                     radius: k.radius.unwrap_or([theme.corner_radius; 4]),
-                                    border_color: [0.0; 4],
-                                    border_width: 0.0,
+                                    border_color: theme.border_up,
+                                    border_width: theme.border_width,
                                     poly: qpoly,
                                 });
                                 continue;
@@ -540,10 +540,16 @@ fn main() {
                                 animating = true;
                             }
                             text_colors.push(lerp4(theme.text_up, theme.text_down, *l));
+                            // Botões do mouse e roda têm cores próprias no tema (aba Cores > Mouse)
+                            let (fill_up, fill_down) = if k.code >= 0x200 {
+                                (theme.mouse_up, theme.mouse_down)
+                            } else {
+                                (theme.key_up, theme.key_down)
+                            };
                             let (qrect, qpoly) = quad_geom(k);
                             quads.push(Quad {
                                 rect: qrect,
-                                color: lerp4(theme.key_up, theme.key_down, *l),
+                                color: lerp4(fill_up, fill_down, *l),
                                 radius: k.radius.unwrap_or([theme.corner_radius; 4]),
                                 border_color: lerp4(theme.border_up, theme.border_down, *l),
                                 border_width: theme.border_width,

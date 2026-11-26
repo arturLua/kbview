@@ -199,6 +199,23 @@ impl App {
     fn page_colors(&mut self, ui: &mut egui::Ui) {
         st::page_header(ui, "Cores", "Cores das teclas, do texto, das bordas e do fundo do overlay.");
 
+        let mut nohboard = false;
+        st::card(ui, "Visual pronto", |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Estilo NohBoard").clicked() {
+                    nohboard = true;
+                }
+                ui.label(
+                    RichText::new("Aplica as cores, a borda e os cantos desse visual. Depois é só ajustar nas caixas abaixo.")
+                        .small()
+                        .color(st::TEXT_DIM),
+                );
+            });
+        });
+        if nohboard {
+            self.theme.apply_nohboard_look();
+        }
+
         st::card(ui, "Pré-visualização", |ui| {
             st::backdrop_picker(ui, &mut self.preview_bg);
             st::key_preview(ui, &self.theme, self.preview_bg);
@@ -214,6 +231,18 @@ impl App {
                     st::color_row(ui, "Tecla pressionada", None, &mut self.theme.key_down);
                     st::color_row(ui, "Texto da tecla solta", None, &mut self.theme.text_up);
                     st::color_row(ui, "Texto da tecla pressionada", None, &mut self.theme.text_down);
+                });
+        });
+
+        st::card(ui, "Mouse", |ui| {
+            egui::Grid::new("colors_mouse_grid")
+                .num_columns(2)
+                .spacing([24.0_f32, 14.0_f32])
+                .min_col_width(170.0)
+                .show(ui, |ui| {
+                    st::color_row(ui, "Botão do mouse solto", Some("Botões, roda e botões laterais"), &mut self.theme.mouse_up);
+                    st::color_row(ui, "Botão do mouse pressionado", None, &mut self.theme.mouse_down);
+                    st::color_row(ui, "Corpo do mouse", Some("Silhueta atrás dos botões"), &mut self.theme.mouse_body);
                 });
         });
 
@@ -235,12 +264,6 @@ impl App {
                         "Fundo do overlay",
                         Some("Opacidade 0% = transparente"),
                         &mut self.theme.background,
-                    );
-                    st::color_row(
-                        ui,
-                        "Corpo do mouse",
-                        Some("Silhueta atrás dos botões do mouse"),
-                        &mut self.theme.mouse_body,
                     );
                 });
         });

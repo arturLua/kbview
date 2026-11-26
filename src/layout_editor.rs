@@ -137,6 +137,24 @@ fn flip_key(k: &mut KeyDef, horizontal: bool) {
     }
 }
 
+/// Um número opcional da tecla (espessura da borda, escala do texto).
+fn opt_f32(
+    ui: &mut egui::Ui,
+    label: &str,
+    slot: &mut Option<f32>,
+    fallback: f32,
+    range: std::ops::RangeInclusive<f32>,
+    speed: f64,
+) {
+    let mut on = slot.is_some();
+    if ui.checkbox(&mut on, label).changed() {
+        *slot = if on { Some(fallback) } else { None };
+    }
+    if let Some(v) = slot.as_mut() {
+        ui.add(egui::DragValue::new(v).speed(speed).clamp_range(range));
+    }
+}
+
 /// Formato do que vai para a área de transferência do sistema ao copiar teclas.
 #[derive(Serialize, Deserialize)]
 struct ClipPayload {
@@ -234,6 +252,7 @@ fn key_from_pick(p: Pick, x: f32) -> KeyDef {
             body: false,
             round: None,
             poly: None,
+            style: layout::KeyStyle::default(),
             x,
             y: 0.0,
             w: 1.0,
@@ -247,6 +266,7 @@ fn key_from_pick(p: Pick, x: f32) -> KeyDef {
             body: false,
             round: None,
             poly: None,
+            style: layout::KeyStyle::default(),
             x,
             y: 0.0,
             w: 1.0,
@@ -568,6 +588,7 @@ impl Editor {
         match self.loaded_name.as_str() {
             "abnt2-completo" => Some(layout::abnt2()),
             "jogos" => Some(layout::jogos()),
+            "nohboard" => Some(layout::nohboard()),
             _ => None,
         }
     }
@@ -611,7 +632,7 @@ impl Editor {
         self.toolbar(ui, new_x);
 
         // ---- Canvas (reserva espaço para o painel da tecla selecionada) ----
-        let extra = if self.selected.is_some() && self.show_adv { 90.0 } else { 0.0 };
+        let extra = if self.selected.is_some() && self.show_adv { 100.0 } else { 0.0 };
         let canvas_h = (ui.available_height() - 240.0 - extra).clamp(150.0, 520.0);
         egui::ScrollArea::both()
             .id_source("canvas_scroll")
@@ -1466,6 +1487,7 @@ impl Editor {
                 // ---- Avançado: scancode, corpo e cantos ----
                 if *show_adv {
                     ui.separator();
+                    egui::ScrollArea::vertical().max_height(120.0).auto_shrink([false, true]).show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut k.body, "Corpo decorativo");
                         if !k.body && k.mouse.is_none() {
@@ -1491,6 +1513,9 @@ impl Editor {
                                 ui.add(egui::DragValue::new(v).speed(0.02).clamp_range(0.0..=3.0).fixed_decimals(2));
                             }
                         }
+                    });
+                        ui.separator();
+                        opt_f32(ui, "Tamanho do texto (x)", &mut k.style.font_scale, 1.0, 0.1..=3.0, 0.05);
                     });
                 }
                 ui.label(

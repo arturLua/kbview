@@ -86,7 +86,7 @@ pub struct Overlay {
     face_pos: Option<usize>,
     font_size: f32,
     loaded_font: Option<(String, String)>, // (caminho do arquivo, família)
-    label_items: Vec<(String, [f32; 4])>,
+    label_items: Vec<(String, [f32; 4], f32)>, // (texto, retângulo, escala da fonte)
     labels: Vec<Label>,
     topmost: bool,
 }
@@ -427,8 +427,8 @@ impl Overlay {
 
     /// Define os textos (um por tecla, na mesma ordem das cores passadas em `render`).
     /// `rect` = [x, y, w, h] em pixels. O texto é centralizado e encolhe se não couber.
-    pub fn set_labels(&mut self, items: &[(&str, [f32; 4])]) {
-        self.label_items = items.iter().map(|(t, r)| (t.to_string(), *r)).collect();
+    pub fn set_labels(&mut self, items: &[(&str, [f32; 4], f32)]) {
+        self.label_items = items.iter().map(|(t, r, s)| (t.to_string(), *r, *s)).collect();
         self.rebuild_labels();
     }
 
@@ -448,8 +448,8 @@ impl Overlay {
                 .map(|f| (f.weight, f.stretch, f.style))
         });
 
-        for (text, r) in &items {
-            let mut size = base;
+        for (text, r, scale) in &items {
+            let mut size = base * scale.max(0.1);
             let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, size * 1.25));
             buffer.set_size(&mut self.font_system, 600.0, 200.0);
 

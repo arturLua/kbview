@@ -24,6 +24,8 @@ pub struct Theme {
     pub border_up: [f32; 4],
     pub border_down: [f32; 4],
     pub mouse_body: [f32; 4], // silhueta decorativa do mouse
+    pub mouse_up: [f32; 4],   // botões do mouse (e roda) soltos
+    pub mouse_down: [f32; 4], // botões do mouse (e roda) pressionados
 
     // Aparência
     pub corner_radius: f32,
@@ -57,6 +59,8 @@ impl Default for Theme {
             border_up: [0.45, 0.45, 0.52, 1.00],
             border_down: [0.70, 0.90, 1.00, 1.00],
             mouse_body: [0.07, 0.07, 0.09, 0.75],
+            mouse_up: [0.12, 0.12, 0.14, 0.70],
+            mouse_down: [0.00, 0.67, 1.00, 0.95],
             corner_radius: 8.0,
             fade_ms: 80.0,
             border_width: 0.0,
@@ -84,6 +88,25 @@ impl Theme {
 
     pub fn load() -> Result<Theme, String> {
         Self::load_from(&Self::path())
+    }
+
+    /// Cores, borda e cantos do visual "Estilo NohBoard" (não mexe em fonte, posição nem layout):
+    /// teclas azul-arroxeadas com borda escura; ao pressionar, o fundo escurece e o texto fica
+    /// amarelo; os botões do mouse ficam amarelos ao pressionar.
+    pub fn apply_nohboard_look(&mut self) {
+        let c = |r: u8, g: u8, b: u8| [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0];
+        self.key_up = c(54, 52, 88);
+        self.key_down = c(46, 44, 75);
+        self.text_up = c(18, 17, 30);
+        self.text_down = c(248, 176, 12);
+        self.border_up = c(38, 37, 63);
+        self.border_down = c(38, 37, 63);
+        self.mouse_up = c(54, 52, 88);
+        self.mouse_down = c(248, 176, 12);
+        self.mouse_body = c(54, 52, 88);
+        self.background = [0.0, 0.0, 0.0, 0.0];
+        self.border_width = 3.0;
+        self.corner_radius = 0.0;
     }
 
     /// Relê o arquivo, aplica só a mudança pedida e grava. Usado pelo overlay para salvar
