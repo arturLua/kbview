@@ -42,6 +42,10 @@ pub struct Theme {
     pub locked: bool,
     /// true = sempre acima de todas as janelas; false = janela normal (fica atrás ao clicar em outra).
     pub always_on_top: bool,
+    /// Modo OBS: o overlay vira uma janela comum (sem transparência por pixel) com fundo de cor
+    /// sólida. O OBS captura sem a borda amarela do WGC e o fundo sai com o filtro Chroma Key.
+    pub obs_mode: bool,
+    pub obs_color: [f32; 4], // cor do fundo no Modo OBS
 
     // Layout ativo: nome do arquivo em layouts\ (sem .json)
     pub layout: String,
@@ -72,6 +76,8 @@ impl Default for Theme {
             pos_y: 100,
             locked: false,
             always_on_top: true,
+            obs_mode: false,
+            obs_color: [0.0, 1.0, 0.0, 1.0],
             layout: "abnt2-completo".to_string(),
         }
     }

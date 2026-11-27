@@ -46,6 +46,7 @@ use winit::window::{WindowBuilder, WindowLevel};
 
 use windows_sys::Win32::Foundation::{GetLastError, POINT};
 use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, MapVirtualKeyW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetCursorPos, SetForegroundWindow, ShowWindow, SW_RESTORE,
 };
@@ -65,6 +66,56 @@ fn lerp4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
         a[2] + (b[2] - a[2]) * t,
         a[3] + (b[3] - a[3]) * t,
     ]
+}
+
+/// O Windows confirma que a tecla/botão `code` (o mesmo código de `down[]`) está mesmo
+/// pressionado agora? `None` = não dá para saber (então não mexemos no estado).
+fn physically_down(code: usize) -> Option<bool> {
+    unsafe {
+        let pressed = |vk: i32| (GetAsyncKeyState(vk) as u16) & 0x8000 != 0;
+        if code >= 0x200 {
+            let vk = match code - 0x200 {
+                0 => 0x01, // esquerdo
+                1 => 0x02, // direito
+                2 => 0x04, // meio
+                3 => 0x05, // X1
+                4 => 0x06, // X2
+                _ => return None, // roda: acende por tempo, não tem "solto"
+            };
+            return Some(pressed(vk));
+        }
+        let sc = (code & 0xFF) as u32;
+        let ext = code & 0x100 != 0;
+        // MAPVK_VSC_TO_VK_EX (3): scancode -> tecla virtual, separando esquerda/direita
+        let vk = MapVirtualKeyW(if ext { 0xE000 | sc } else { sc }, 3);
+        if vk == 0 {
+            return None;
+        }
+        let mut any = pressed(vk as i32);
+        if !ext {
+            // Teclado numérico: o mapeamento devolve a tecla de navegação; confere o numpad também
+            let np = match sc {
+                0x47 => 0x67,
+                0x48 => 0x68,
+                0x49 => 0x69,
+                0x4A => 0x6D,
+                0x4B => 0x64,
+                0x4C => 0x65,
+                0x4D => 0x66,
+                0x4E => 0x6B,
+                0x4F => 0x61,
+                0x50 => 0x62,
+                0x51 => 0x63,
+                0x52 => 0x60,
+                0x53 => 0x6E,
+                _ => 0,
+            };
+            if np != 0 {
+                any |= pressed(np);
+            }
+        }
+        Some(any)
+    }
 }
 
 fn mtime(p: &Path) -> Option<SystemTime> {
@@ -234,13 +285,14 @@ fn main() {
     };
 
     let mut overlay = Overlay::new(hwnd, rl.width, rl.height);
+    overlay.set_obs_mode(theme.obs_mode);
     overlay.set_click_through(theme.locked);
     overlay.set_topmost(theme.always_on_top);
     let ctx_proxy = event_loop.create_proxy();
     input::spawn(event_loop.create_proxy());
 
     // Ícone da bandeja (precisa viver até o fim do loop)
-    let tray = match tray::create(event_loop.create_proxy(), theme.locked, theme.always_on_top) {
+    let tray = match tray::create(event_loop.create_proxy(), theme.locked, theme.always_on_top, theme.obs_mode) {
         Ok(t) => Some(t),
         Err(e) => {
             vlog!("[tray] falha ao criar ícone: {e}");
@@ -266,6 +318,7 @@ fn main() {
     let mut last_frame = Instant::now();
     let mut pending: Option<Instant> = None; // instante do 1º evento ainda não desenhado
     let mut next_top = Instant::now() + Duration::from_secs(1);
+    let mut next_resync = Instant::now() + Duration::from_millis(250);
     let mut next_theme_check = Instant::now() + Duration::from_millis(500);
 
     vlog!("kbview iniciado. Tema: {}", theme_path.display());
@@ -331,6 +384,19 @@ fn main() {
                         vlog!("[tema] erro ao salvar sempre-no-topo: {e}");
                     }
                 }
+                Event::UserEvent(InputEvent::ToggleObs) => {
+                    theme.obs_mode = !theme.obs_mode;
+                    overlay.set_obs_mode(theme.obs_mode);
+                    overlay.set_click_through(theme.locked);
+                    if let Some(t) = &tray {
+                        t.set_obs(theme.obs_mode);
+                    }
+                    let v = theme.obs_mode;
+                    if let Err(e) = Theme::patch_on_disk(|t| t.obs_mode = v) {
+                        vlog!("[tema] erro ao salvar modo OBS: {e}");
+                    }
+                    dirty = true;
+                }
                 Event::UserEvent(InputEvent::SendBack) => overlay.send_to_back(),
                 Event::UserEvent(InputEvent::BringFront) => overlay.bring_to_front(),
                 Event::UserEvent(InputEvent::ToggleLock) => {
@@ -371,9 +437,8 @@ fn main() {
                         }
                         (MouseButton::Right, ElementState::Released) if !theme.locked => {
                             drag = None;
-                            if let Some(ev) = tray::context_menu(hwnd, theme.always_on_top) {
-                                let _ = ctx_proxy.send_event(ev);
-                            }
+                            // O menu roda em outra thread: o overlay segue atualizando enquanto ele está aberto
+                            tray::show_context_menu(ctx_proxy.clone(), theme.always_on_top, theme.obs_mode);
                         }
                         _ => {}
                     }
@@ -389,12 +454,33 @@ fn main() {
                     }
                 }
 
+                // A janela pediu para ser redesenhada (ex.: ficou descoberta): redesenha
+                Event::WindowEvent { event: WindowEvent::RedrawRequested, .. } => {
+                    dirty = true;
+                }
+                Event::WindowEvent { event: WindowEvent::Focused(f), .. } => {
+                    vlog!("[janela] foco: {f}");
+                }
+
                 Event::AboutToWait => {
                     let now = Instant::now();
 
                     if now >= next_top {
                         overlay.keep_topmost();
                         next_top = now + Duration::from_secs(1);
+                    }
+
+                    // Rede de segurança: se o Windows diz que uma tecla/botão não está pressionado mas
+                    // o overlay ainda mostra pressionado (um "soltar" perdido), solta.
+                    if now >= next_resync {
+                        next_resync = now + Duration::from_millis(250);
+                        for i in 0..down.len() {
+                            if down[i] && physically_down(i) == Some(false) {
+                                down[i] = false;
+                                dirty = true;
+                                vlog!("[resync] 0x{i:03X} estava preso; solto");
+                            }
+                        }
                     }
 
                     // Terminou de arrastar: grava a posição (relendo o arquivo, sem pisar no painel)
@@ -449,6 +535,13 @@ fn main() {
                                             t.set_topmost(new_theme.always_on_top);
                                         }
                                     }
+                                    if new_theme.obs_mode != theme.obs_mode {
+                                        overlay.set_obs_mode(new_theme.obs_mode);
+                                        overlay.set_click_through(new_theme.locked);
+                                        if let Some(t) = &tray {
+                                            t.set_obs(new_theme.obs_mode);
+                                        }
+                                    }
                                     if font_changed(&theme, &new_theme) {
                                         overlay.apply_font(&new_theme);
                                     }
@@ -496,7 +589,10 @@ fn main() {
 
                         // Destravado e sem fundo: um véu quase invisível (2%) deixa a janela inteira
                         // "agarrável" (pixels 100% transparentes deixam o mouse passar).
-                        let bg = if theme.background[3] > 0.001 {
+                        let bg = if theme.obs_mode {
+                            // Modo OBS: fundo opaco de cor sólida (para o Chroma Key), sem cantos arredondados
+                            Some([theme.obs_color[0], theme.obs_color[1], theme.obs_color[2], 1.0])
+                        } else if theme.background[3] > 0.001 {
                             Some(theme.background)
                         } else if !theme.locked {
                             Some([0.0, 0.0, 0.0, 0.02])
@@ -507,7 +603,7 @@ fn main() {
                             quads.push(Quad {
                                 rect: [0.0, 0.0, rl.width as f32, rl.height as f32],
                                 color: bg,
-                                radius: [14.0; 4],
+                                radius: [if theme.obs_mode { 0.0 } else { 14.0 }; 4],
                                 border_color: [0.0; 4],
                                 border_width: 0.0,
                                 poly: [0, 0],
@@ -559,7 +655,12 @@ fn main() {
                             });
                         }
 
+                        let t_render = Instant::now();
                         overlay.render(&quads, &text_colors);
+                        let spent = t_render.elapsed();
+                        if spent > Duration::from_millis(30) {
+                            vlog!("[render] lento: {:.1} ms", spent.as_secs_f64() * 1000.0);
+                        }
 
                         if let Some(t) = pending.take() {
                             vlog!(
@@ -580,6 +681,9 @@ fn main() {
                     }
                     if let Some(t0) = pos_save_at {
                         wake = wake.min(t0 + Duration::from_millis(300));
+                    }
+                    if down.iter().any(|d| *d) {
+                        wake = wake.min(next_resync); // só confere enquanto há algo pressionado
                     }
                     elwt.set_control_flow(if dirty {
                         ControlFlow::WaitUntil(now + Duration::from_millis(16))

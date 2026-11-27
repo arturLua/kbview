@@ -16,8 +16,8 @@ use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
 use windows_sys::Win32::Foundation::{POINT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteObject, GetDC, SelectObject, BITMAPINFO,
-    BLENDFUNCTION,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, SelectObject, BITMAPINFO,
+    BLENDFUNCTION, SRCCOPY,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, UpdateLayeredWindow, GWL_EXSTYLE,
@@ -89,14 +89,16 @@ pub struct Overlay {
     label_items: Vec<(String, [f32; 4], f32)>, // (texto, retângulo, escala da fonte)
     labels: Vec<Label>,
     topmost: bool,
+    obs_mode: bool,
 }
 
 impl Overlay {
     pub fn new(hwnd: isize, w: u32, h: u32) -> Self {
-        // ---- Estilos da janela: layered + click-through + sem foco + fora do Alt-Tab ----
+        // ---- Estilos da janela: layered + click-through + sem foco + sempre no topo ----
+        // Sem WS_EX_TOOLWINDOW de propósito: o OBS não lista janelas com esse estilo na captura de janela.
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-            let ex = ex | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+            let ex = (ex | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST) & !WS_EX_TOOLWINDOW;
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
             SetWindowPos(
                 hwnd,
@@ -277,6 +279,7 @@ impl Overlay {
             label_items: Vec::new(),
             labels: Vec::new(),
             topmost: true,
+            obs_mode: false,
         }
     }
 
@@ -486,10 +489,37 @@ impl Overlay {
     /// Liga/desliga o click-through. Desligado, a janela recebe o mouse (só onde o pixel
     /// não é 100% transparente) e dá para arrastá-la.
     pub fn set_click_through(&self, on: bool) {
+        if self.obs_mode {
+            return; // janela comum (sem transparência por pixel): não dá para ser click-through
+        }
         unsafe {
             let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
             let ex = if on { ex | WS_EX_TRANSPARENT } else { ex & !WS_EX_TRANSPARENT };
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex as isize);
+        }
+    }
+
+    /// Modo OBS: sem WS_EX_LAYERED (janela comum, que o OBS captura mesmo sem foco e sem a borda
+    /// amarela) e desenhada direto no DC da janela. Desligado, volta à transparência por pixel.
+    /// Depois de chamar, reaplique `set_click_through` e redesenhe.
+    pub fn set_obs_mode(&mut self, on: bool) {
+        if self.obs_mode == on {
+            return;
+        }
+        self.obs_mode = on;
+        unsafe {
+            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
+            let ex = if on { ex & !(WS_EX_LAYERED | WS_EX_TRANSPARENT) } else { ex | WS_EX_LAYERED };
+            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex as isize);
+            SetWindowPos(
+                self.hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
         }
     }
 
@@ -629,6 +659,18 @@ impl Overlay {
             }
         }
         self.readback.unmap();
+
+        if self.obs_mode {
+            // Janela comum: copia o quadro direto para o DC da janela (o fundo é opaco)
+            unsafe {
+                let hdc = GetDC(self.hwnd);
+                if hdc != 0 {
+                    BitBlt(hdc, 0, 0, self.w as i32, self.h as i32, self.mem_dc, 0, 0, SRCCOPY);
+                    ReleaseDC(self.hwnd, hdc);
+                }
+            }
+            return;
+        }
 
         unsafe {
             let size = SIZE { cx: self.w as i32, cy: self.h as i32 };

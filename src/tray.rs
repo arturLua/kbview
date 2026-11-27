@@ -3,6 +3,7 @@
 //! Os cliques viram InputEvent::{OpenEditor, OpenSettings, ToggleLock, Quit} no loop do winit.
 
 use std::ptr::null;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -10,9 +11,11 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use winit::event_loop::EventLoopProxy;
 
 use windows_sys::Win32::Foundation::POINT;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, PostMessageW, SetForegroundWindow,
-    TrackPopupMenu, MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow, GetCursorPos, PostMessageW,
+    SetForegroundWindow, TrackPopupMenu, MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WM_NULL, WS_POPUP,
 };
 
 use crate::input::InputEvent;
@@ -22,6 +25,7 @@ pub struct Tray {
     _icon: TrayIcon,
     lock_item: MenuItem,
     top_item: MenuItem,
+    obs_item: MenuItem,
 }
 
 impl Tray {
@@ -32,6 +36,10 @@ impl Tray {
     pub fn set_topmost(&self, on: bool) {
         self.top_item.set_text(top_text(on));
     }
+
+    pub fn set_obs(&self, on: bool) {
+        self.obs_item.set_text(obs_text(on));
+    }
 }
 
 fn lock_text(locked: bool) -> &'static str {
@@ -39,6 +47,14 @@ fn lock_text(locked: bool) -> &'static str {
         "Destravar posição (permitir mover)"
     } else {
         "Travar posição (clicar através)"
+    }
+}
+
+fn obs_text(on: bool) -> &'static str {
+    if on {
+        "Desativar Modo OBS"
+    } else {
+        "Ativar Modo OBS (fundo sólido para Chroma Key)"
     }
 }
 
@@ -76,7 +92,7 @@ fn make_icon() -> Result<Icon, String> {
 
 /// Cria o ícone. Precisa ser chamado na thread principal (a do loop do winit) e o
 /// `Tray` retornado deve ficar vivo enquanto o app roda.
-pub fn create(proxy: EventLoopProxy<InputEvent>, locked: bool, topmost: bool) -> Result<Tray, String> {
+pub fn create(proxy: EventLoopProxy<InputEvent>, locked: bool, topmost: bool, obs: bool) -> Result<Tray, String> {
     let menu = Menu::new();
     let editor = MenuItem::new("Editar layout...", true, None);
     let props = MenuItem::new("Propriedades...", true, None);
@@ -84,6 +100,7 @@ pub fn create(proxy: EventLoopProxy<InputEvent>, locked: bool, topmost: bool) ->
     let top = MenuItem::new(top_text(topmost), true, None);
     let back = MenuItem::new("Enviar para trás das outras janelas", true, None);
     let front = MenuItem::new("Trazer para a frente", true, None);
+    let obs_item = MenuItem::new(obs_text(obs), true, None);
     let quit = MenuItem::new("Sair", true, None);
     menu.append(&editor).map_err(|e| e.to_string())?;
     menu.append(&props).map_err(|e| e.to_string())?;
@@ -91,6 +108,7 @@ pub fn create(proxy: EventLoopProxy<InputEvent>, locked: bool, topmost: bool) ->
     menu.append(&top).map_err(|e| e.to_string())?;
     menu.append(&back).map_err(|e| e.to_string())?;
     menu.append(&front).map_err(|e| e.to_string())?;
+    menu.append(&obs_item).map_err(|e| e.to_string())?;
     menu.append(&lock).map_err(|e| e.to_string())?;
     menu.append(&PredefinedMenuItem::separator()).map_err(|e| e.to_string())?;
     menu.append(&quit).map_err(|e| e.to_string())?;
@@ -101,6 +119,7 @@ pub fn create(proxy: EventLoopProxy<InputEvent>, locked: bool, topmost: bool) ->
         (top.id().clone(), InputEvent::ToggleTopmost),
         (back.id().clone(), InputEvent::SendBack),
         (front.id().clone(), InputEvent::BringFront),
+        (obs_item.id().clone(), InputEvent::ToggleObs),
         (lock.id().clone(), InputEvent::ToggleLock),
         (quit.id().clone(), InputEvent::Quit),
     ];
@@ -121,52 +140,96 @@ pub fn create(proxy: EventLoopProxy<InputEvent>, locked: bool, topmost: bool) ->
         .build()
         .map_err(|e| e.to_string())?;
 
-    Ok(Tray { _icon: icon, lock_item: lock, top_item: top })
+    Ok(Tray { _icon: icon, lock_item: lock, top_item: top, obs_item })
 }
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Só um menu de contexto aberto por vez.
+static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
 /// Menu de contexto do overlay (botão direito sobre a janela destravada), em Win32 puro.
-/// Bloqueia até o usuário escolher ou dispensar e devolve o evento correspondente.
-pub fn context_menu(hwnd: isize, topmost: bool) -> Option<InputEvent> {
-    unsafe {
-        let menu = CreatePopupMenu();
-        if menu == 0 {
-            return None;
+///
+/// Roda numa THREAD PRÓPRIA, com uma janelinha invisível como dona do menu. Assim o loop
+/// principal continua atualizando as teclas enquanto o menu está aberto (um menu modal dentro
+/// do loop congelava o overlay) e o menu fecha normalmente ao clicar fora. A escolha volta ao
+/// loop como InputEvent pelo proxy.
+pub fn show_context_menu(proxy: EventLoopProxy<InputEvent>, topmost: bool, obs: bool) {
+    if MENU_OPEN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("ctxmenu".into()).spawn(move || {
+        let ev = unsafe { run_context_menu(topmost, obs) };
+        MENU_OPEN.store(false, Ordering::SeqCst);
+        if let Some(ev) = ev {
+            let _ = proxy.send_event(ev);
         }
-        let add = |id: usize, text: &str| {
-            let w = wide(text);
-            AppendMenuW(menu, MF_STRING, id, w.as_ptr());
-        };
-        add(1, "Editar layout...");
-        add(2, "Propriedades...");
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        add(5, top_text(topmost));
-        // "Enviar para trás" não faz sentido enquanto a janela é sempre-no-topo
-        let back = wide("Enviar para trás das outras janelas");
-        AppendMenuW(menu, if topmost { MF_STRING | MF_GRAYED } else { MF_STRING }, 6, back.as_ptr());
-        add(3, "Travar posição (clicar através)");
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        add(4, "Sair");
+    });
+    if spawned.is_err() {
+        MENU_OPEN.store(false, Ordering::SeqCst);
+    }
+}
 
-        let mut pt = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut pt);
-        // Necessário para o menu fechar ao clicar fora dele
-        SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null());
-        PostMessageW(hwnd, WM_NULL, 0, 0);
-        DestroyMenu(menu);
+unsafe fn run_context_menu(topmost: bool, obs: bool) -> Option<InputEvent> {
+    // Janela invisível, só para ser dona do menu (precisa pertencer a esta thread)
+    let class = wide("STATIC");
+    let owner = CreateWindowExW(
+        0,
+        class.as_ptr(),
+        null(),
+        WS_POPUP,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        GetModuleHandleW(null()),
+        null(),
+    );
+    if owner == 0 {
+        return None;
+    }
+    let menu = CreatePopupMenu();
+    if menu == 0 {
+        DestroyWindow(owner);
+        return None;
+    }
+    let add = |id: usize, text: &str| {
+        let w = wide(text);
+        AppendMenuW(menu, MF_STRING, id, w.as_ptr());
+    };
+    add(1, "Editar layout...");
+    add(2, "Propriedades...");
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    add(5, top_text(topmost));
+    // "Enviar para trás" não faz sentido enquanto a janela é sempre-no-topo
+    let back = wide("Enviar para trás das outras janelas");
+    AppendMenuW(menu, if topmost { MF_STRING | MF_GRAYED } else { MF_STRING }, 6, back.as_ptr());
+    add(7, obs_text(obs));
+    add(3, "Travar posição (clicar através)");
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    add(4, "Sair");
 
-        match cmd {
-            1 => Some(InputEvent::OpenEditor),
-            2 => Some(InputEvent::OpenSettings),
-            3 => Some(InputEvent::ToggleLock),
-            5 => Some(InputEvent::ToggleTopmost),
-            6 => Some(InputEvent::SendBack),
-            4 => Some(InputEvent::Quit),
-            _ => None,
-        }
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    // A dona do menu precisa estar em primeiro plano para o menu fechar ao clicar fora dele
+    SetForegroundWindow(owner);
+    let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, owner, null());
+    PostMessageW(owner, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+    DestroyWindow(owner);
+
+    match cmd {
+        1 => Some(InputEvent::OpenEditor),
+        2 => Some(InputEvent::OpenSettings),
+        3 => Some(InputEvent::ToggleLock),
+        4 => Some(InputEvent::Quit),
+        5 => Some(InputEvent::ToggleTopmost),
+        6 => Some(InputEvent::SendBack),
+        7 => Some(InputEvent::ToggleObs),
+        _ => None,
     }
 }
