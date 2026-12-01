@@ -207,17 +207,6 @@ pub fn color_swatch(ui: &mut egui::Ui, id: egui::Id, c: &mut [f32; 4]) {
     });
 }
 
-/// Escolha do fundo da pré-visualização (a aparência real depende do que está atrás do overlay).
-pub fn backdrop_picker(ui: &mut egui::Ui, backdrop: &mut u8) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Fundo da prévia:").small().color(TEXT_DIM));
-        for (v, name) in [(0_u8, "Xadrez"), (1_u8, "Escuro"), (2_u8, "Claro")] {
-            ui.selectable_value(&mut *backdrop, v, name);
-        }
-    });
-    ui.add_space(4.0);
-}
-
 /// Item da navegação lateral: barra de destaque quando selecionado, hover suave.
 pub fn nav_item(ui: &mut egui::Ui, selected: bool, text: &str) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
@@ -301,42 +290,18 @@ fn draw_key(
 }
 
 /// Pré-visualização das teclas com o tema atual, sobre um xadrez (mostra a transparência).
-pub fn key_preview(ui: &mut egui::Ui, t: &Theme, backdrop: u8) {
+pub fn key_preview(ui: &mut egui::Ui, t: &Theme, _backdrop: u8) {
     let size = vec2(ui.available_width(), 132.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter_at(rect);
 
-    match backdrop {
-        1 => {
-            p.rect_filled(rect, Rounding::ZERO, Color32::from_rgb(18, 18, 20));
-        }
-        2 => {
-            p.rect_filled(rect, Rounding::ZERO, Color32::from_rgb(226, 226, 232));
-        }
-        _ => {
-            p.rect_filled(rect, Rounding::ZERO, Color32::from_gray(54));
-            let sq = 10.0_f32;
-            let cols = (rect.width() / sq).ceil() as i32;
-            let rows = (rect.height() / sq).ceil() as i32;
-            for r in 0..rows {
-                for c in 0..cols {
-                    if (r + c) % 2 == 1 {
-                        let min = pos2(rect.min.x + c as f32 * sq, rect.min.y + r as f32 * sq);
-                        p.rect_filled(
-                            Rect::from_min_size(min, vec2(sq, sq)),
-                            Rounding::ZERO,
-                            Color32::from_gray(66),
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    // Fundo do overlay (se tiver opacidade)
-    if t.background[3] > 0.001 {
-        p.rect_filled(rect.shrink(10.0), Rounding::same(14.0), col(t.background));
-    }
+    // O overlay é uma janela de cor sólida (a cor que o Chroma Key do OBS remove)
+    let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    p.rect_filled(
+        rect,
+        Rounding::ZERO,
+        Color32::from_rgb(to8(t.obs_color[0]), to8(t.obs_color[1]), to8(t.obs_color[2])),
+    );
 
     let cy = rect.center().y - 10.0;
     draw_key(

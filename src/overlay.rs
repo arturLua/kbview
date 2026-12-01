@@ -1,11 +1,11 @@
-//! Renderização wgpu OFFSCREEN + entrega ao Windows via UpdateLayeredWindow.
+//! Renderização wgpu OFFSCREEN + entrega ao Windows com BitBlt.
 //!
-//! A GPU desenha numa textura BGRA premultiplicada, copiamos (~1 MB) para um DIB e o
-//! DWM compõe com alpha por pixel. Funciona em qualquer GPU/driver.
+//! A GPU desenha numa textura BGRA, copiamos (~1 MB) para um DIB e o BitBlt joga o quadro na
+//! janela. A janela é comum e de cor sólida (como no NohBoard): o OBS captura com Chroma Key.
 
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 
 use bytemuck::{Pod, Zeroable};
 use glyphon::{
@@ -14,15 +14,12 @@ use glyphon::{
 };
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
-use windows_sys::Win32::Foundation::{POINT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, SelectObject, BITMAPINFO,
-    BLENDFUNCTION, SRCCOPY,
+    SRCCOPY,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, UpdateLayeredWindow, GWL_EXSTYLE,
-    HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
 };
 
 use crate::layout::MAX_POLY_POINTS;
@@ -30,7 +27,6 @@ use crate::theme::Theme;
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 const MAX_QUADS: u64 = 256;
-const ULW_ALPHA: u32 = 2;
 /// Buffer uniform com os contornos dos polígonos: 2 pontos por vec4 (16 bytes).
 const PTS_BYTES: u64 = (MAX_POLY_POINTS / 2 * 16) as u64;
 
@@ -88,28 +84,12 @@ pub struct Overlay {
     loaded_font: Option<(String, String)>, // (caminho do arquivo, família)
     label_items: Vec<(String, [f32; 4], f32)>, // (texto, retângulo, escala da fonte)
     labels: Vec<Label>,
-    topmost: bool,
-    obs_mode: bool,
 }
 
 impl Overlay {
     pub fn new(hwnd: isize, w: u32, h: u32) -> Self {
-        // ---- Estilos da janela: layered + click-through + sem foco + sempre no topo ----
-        // Sem WS_EX_TOOLWINDOW de propósito: o OBS não lista janelas com esse estilo na captura de janela.
-        unsafe {
-            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-            let ex = (ex | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST) & !WS_EX_TOOLWINDOW;
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
-            SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
-        }
+        // Janela comum: sem layered, sem topmost, sem tool window. O OBS a lista e captura com
+        // BitBlt, e ela só fica na frente das outras quando você a traz.
 
         // ---- wgpu (sem surface) ----
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -278,13 +258,11 @@ impl Overlay {
             loaded_font: None,
             label_items: Vec::new(),
             labels: Vec::new(),
-            topmost: true,
-            obs_mode: false,
         }
     }
 
     /// Muda o tamanho do canvas (cada layout tem o seu). Recria textura, readback,
-    /// uniform e o DIB; a janela é redimensionada pelo próprio UpdateLayeredWindow.
+    /// uniform e o DIB, e redimensiona a janela.
     pub fn resize(&mut self, w: u32, h: u32) {
         if w == self.w && h == self.h {
             return;
@@ -342,8 +320,8 @@ impl Overlay {
             self.bmp = bmp;
             self.bits = bits as *mut u8;
 
-            // Redimensiona a JANELA de verdade, mantendo a posição. O UpdateLayeredWindow não
-            // faz a janela crescer, e sem isso o layout maior era cortado no tamanho do anterior.
+            // Redimensiona a JANELA de verdade, mantendo a posição. Sem isso o layout maior
+            // seria cortado no tamanho do anterior.
             SetWindowPos(
                 self.hwnd,
                 0,
@@ -486,81 +464,10 @@ impl Overlay {
         self.label_items = items;
     }
 
-    /// Liga/desliga o click-through. Desligado, a janela recebe o mouse (só onde o pixel
-    /// não é 100% transparente) e dá para arrastá-la.
-    pub fn set_click_through(&self, on: bool) {
-        if self.obs_mode {
-            return; // janela comum (sem transparência por pixel): não dá para ser click-through
-        }
-        unsafe {
-            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
-            let ex = if on { ex | WS_EX_TRANSPARENT } else { ex & !WS_EX_TRANSPARENT };
-            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex as isize);
-        }
-    }
-
-    /// Modo OBS: sem WS_EX_LAYERED (janela comum, que o OBS captura mesmo sem foco e sem a borda
-    /// amarela) e desenhada direto no DC da janela. Desligado, volta à transparência por pixel.
-    /// Depois de chamar, reaplique `set_click_through` e redesenhe.
-    pub fn set_obs_mode(&mut self, on: bool) {
-        if self.obs_mode == on {
-            return;
-        }
-        self.obs_mode = on;
-        unsafe {
-            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
-            let ex = if on { ex & !(WS_EX_LAYERED | WS_EX_TRANSPARENT) } else { ex | WS_EX_LAYERED };
-            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex as isize);
-            SetWindowPos(
-                self.hwnd,
-                0,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
-        }
-    }
-
-    /// "Sempre no topo" ligado/desligado. Desligado, a janela vira normal: quando você clica
-    /// em outra janela, ela passa para trás (e continua visível para o OBS).
-    pub fn set_topmost(&mut self, on: bool) {
-        self.topmost = on;
-        unsafe {
-            SetWindowPos(
-                self.hwnd,
-                if on { HWND_TOPMOST } else { HWND_NOTOPMOST },
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
-    }
-
-    /// Manda para baixo de todas as janelas (sem minimizar e sem tirar o foco de ninguém).
-    pub fn send_to_back(&self) {
-        unsafe {
-            SetWindowPos(self.hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        }
-    }
-
-    /// Traz para a frente das janelas normais (sem tirar o foco de ninguém).
+    /// Traz a janela para a frente das outras (sem tirar o foco de ninguém).
     pub fn bring_to_front(&self) {
         unsafe {
             SetWindowPos(self.hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        }
-    }
-
-    /// Reafirma TOPMOST (jogos borderless às vezes "roubam" o topo da pilha Z).
-    pub fn keep_topmost(&self) {
-        if !self.topmost {
-            return;
-        }
-        unsafe {
-            SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }
 
@@ -660,29 +567,13 @@ impl Overlay {
         }
         self.readback.unmap();
 
-        if self.obs_mode {
-            // Janela comum: copia o quadro direto para o DC da janela (o fundo é opaco)
-            unsafe {
-                let hdc = GetDC(self.hwnd);
-                if hdc != 0 {
-                    BitBlt(hdc, 0, 0, self.w as i32, self.h as i32, self.mem_dc, 0, 0, SRCCOPY);
-                    ReleaseDC(self.hwnd, hdc);
-                }
-            }
-            return;
-        }
-
+        // Copia o quadro direto para o DC da janela (o fundo é opaco, não há alpha a compor)
         unsafe {
-            let size = SIZE { cx: self.w as i32, cy: self.h as i32 };
-            let src = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION {
-                BlendOp: 0,             // AC_SRC_OVER
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: 1,         // AC_SRC_ALPHA (alpha por pixel, premultiplicado)
-            };
-            // pptdst = null: mantém a posição atual da janela
-            UpdateLayeredWindow(self.hwnd, self.screen_dc, null(), &size, self.mem_dc, &src, 0, &blend, ULW_ALPHA);
+            let hdc = GetDC(self.hwnd);
+            if hdc != 0 {
+                BitBlt(hdc, 0, 0, self.w as i32, self.h as i32, self.mem_dc, 0, 0, SRCCOPY);
+                ReleaseDC(self.hwnd, hdc);
+            }
         }
     }
 }

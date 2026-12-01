@@ -75,6 +75,12 @@ pub struct KeyStyle {
     /// Multiplica o tamanho da fonte do tema (1.0 = igual).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_scale: Option<f32>,
+    /// true = esta tecla não tem borda nenhuma (nem solta, nem pressionada).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_border: bool,
+    /// true = esta tecla perde a borda ao ser pressionada (a borda some junto com o fade).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_border_down: bool,
 }
 
 impl KeyStyle {
@@ -650,7 +656,7 @@ fn nb_poly(v: &mut Vec<KeyDef>, style: KeyStyle, code: Option<u16>, pts: &[[f32;
 pub fn nohboard() -> Layout {
     let none = KeyStyle::default();
     // Setas: o triângulo é desenhado com metade do tamanho do texto
-    let arrow = KeyStyle { font_scale: Some(0.5) };
+    let arrow = KeyStyle { font_scale: Some(0.5), ..KeyStyle::default() };
 
     let mut v = Vec::new();
     let h = 0.875;

@@ -102,8 +102,6 @@ impl App {
                     th.pos_x = t.pos_x;
                     th.pos_y = t.pos_y;
                     th.locked = t.locked;
-                    th.always_on_top = t.always_on_top;
-                    th.obs_mode = t.obs_mode;
                 }
             }
         }
@@ -218,7 +216,6 @@ impl App {
         }
 
         st::card(ui, "Pré-visualização", |ui| {
-            st::backdrop_picker(ui, &mut self.preview_bg);
             st::key_preview(ui, &self.theme, self.preview_bg);
         });
 
@@ -247,11 +244,10 @@ impl App {
                 });
         });
 
-        st::card(ui, "Modo OBS", |ui| {
-            ui.checkbox(&mut self.theme.obs_mode, "Fundo de cor sólida (para usar o filtro Chroma Key no OBS)");
+        st::card(ui, "Fundo do overlay", |ui| {
             ui.label(
                 RichText::new(
-                    "Deixa o overlay uma janela comum, que o OBS captura sem a borda amarela e mesmo coberta por outras janelas. No OBS: Captura de Janela, método BitBlt, e o filtro Chroma Key. Use cores de tecla opacas. Nesse modo o overlay não deixa o mouse passar.",
+                    "O overlay é uma janela comum de cor sólida, como no NohBoard. No OBS: Captura de Janela (método BitBlt) e o filtro Chroma Key com esta mesma cor. Use cores de tecla opacas, senão elas se misturam com o fundo.",
                 )
                 .small()
                 .color(st::TEXT_DIM),
@@ -271,7 +267,7 @@ impl App {
                 });
         });
 
-        st::card(ui, "Bordas e fundo", |ui| {
+        st::card(ui, "Bordas", |ui| {
             egui::Grid::new("colors_border_grid")
                 .num_columns(2)
                 .spacing([24.0_f32, 14.0_f32])
@@ -284,12 +280,6 @@ impl App {
                         &mut self.theme.border_up,
                     );
                     st::color_row(ui, "Borda da tecla pressionada", None, &mut self.theme.border_down);
-                    st::color_row(
-                        ui,
-                        "Fundo do overlay",
-                        Some("Opacidade 0% = transparente"),
-                        &mut self.theme.background,
-                    );
                 });
         });
     }
@@ -298,7 +288,6 @@ impl App {
         st::page_header(ui, "Aparência", "Formato das teclas e animação.");
 
         st::card(ui, "Pré-visualização", |ui| {
-            st::backdrop_picker(ui, &mut self.preview_bg);
             st::key_preview(ui, &self.theme, self.preview_bg);
         });
 
@@ -371,9 +360,9 @@ impl eframe::App for App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Restaurar padrão").clicked() {
                             // Mantém onde a janela está e se está travada
-                            let keep = (self.theme.pos_x, self.theme.pos_y, self.theme.locked, self.theme.always_on_top, self.theme.obs_mode);
+                            let keep = (self.theme.pos_x, self.theme.pos_y, self.theme.locked);
                             self.theme = Theme::default();
-                            (self.theme.pos_x, self.theme.pos_y, self.theme.locked, self.theme.always_on_top, self.theme.obs_mode) = keep;
+                            (self.theme.pos_x, self.theme.pos_y, self.theme.locked) = keep;
                         }
                     });
                 });

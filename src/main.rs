@@ -42,10 +42,10 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Event, MouseButton, WindowEvent};
 use winit::event_loop::{ControlFlow, EventLoopBuilder};
-use winit::window::{WindowBuilder, WindowLevel};
+use winit::window::WindowBuilder;
 
-use windows_sys::Win32::Foundation::{GetLastError, POINT};
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::Foundation::{GetLastError, FILETIME, POINT};
+use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, GetProcessTimes};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, MapVirtualKeyW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetCursorPos, SetForegroundWindow, ShowWindow, SW_RESTORE,
@@ -66,6 +66,17 @@ fn lerp4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
         a[2] + (b[2] - a[2]) * t,
         a[3] + (b[3] - a[3]) * t,
     ]
+}
+
+/// Tempo total de CPU (kernel + usuário) deste processo, em unidades de 100 ns.
+fn cpu_time_100ns() -> u64 {
+    unsafe {
+        let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut c, mut e, mut k, mut u) = (z, z, z, z);
+        GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u);
+        let ft = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+        ft(k) + ft(u)
+    }
 }
 
 /// O Windows confirma que a tecla/botão `code` (o mesmo código de `down[]`) está mesmo
@@ -275,7 +286,6 @@ fn main() {
         .with_resizable(false)
         .with_inner_size(PhysicalSize::new(rl.width, rl.height))
         .with_position(PhysicalPosition::new(theme.pos_x, theme.pos_y))
-        .with_window_level(WindowLevel::AlwaysOnTop)
         .build(&event_loop)
         .expect("falha ao criar janela");
 
@@ -285,14 +295,11 @@ fn main() {
     };
 
     let mut overlay = Overlay::new(hwnd, rl.width, rl.height);
-    overlay.set_obs_mode(theme.obs_mode);
-    overlay.set_click_through(theme.locked);
-    overlay.set_topmost(theme.always_on_top);
     let ctx_proxy = event_loop.create_proxy();
     input::spawn(event_loop.create_proxy());
 
     // Ícone da bandeja (precisa viver até o fim do loop)
-    let tray = match tray::create(event_loop.create_proxy(), theme.locked, theme.always_on_top, theme.obs_mode) {
+    let tray = match tray::create(event_loop.create_proxy(), theme.locked) {
         Ok(t) => Some(t),
         Err(e) => {
             vlog!("[tray] falha ao criar ícone: {e}");
@@ -317,8 +324,15 @@ fn main() {
     let mut animating_prev = false;
     let mut last_frame = Instant::now();
     let mut pending: Option<Instant> = None; // instante do 1º evento ainda não desenhado
-    let mut next_top = Instant::now() + Duration::from_secs(1);
     let mut next_resync = Instant::now() + Duration::from_millis(250);
+    // Estatísticas de desempenho (só com --verbose): resumo no log a cada 10 s
+    let verbose = LOG.get().is_some();
+    let mut next_perf = Instant::now() + Duration::from_secs(10);
+    let (mut p_events, mut p_lat_n, mut p_rnd_n) = (0u32, 0u32, 0u32);
+    let (mut p_lat_sum, mut p_lat_max) = (0.0f64, 0.0f64);
+    let (mut p_rnd_sum, mut p_rnd_max) = (0.0f64, 0.0f64);
+    let mut p_cpu0 = cpu_time_100ns();
+    let mut p_wall0 = Instant::now();
     let mut next_theme_check = Instant::now() + Duration::from_millis(500);
 
     vlog!("kbview iniciado. Tema: {}", theme_path.display());
@@ -335,6 +349,7 @@ fn main() {
                         down[i] = d;
                         dirty = true;
                         pending.get_or_insert(t);
+                        p_events += 1;
 
                         let name = rl
                             .keys
@@ -373,35 +388,9 @@ fn main() {
                 }
                 Event::UserEvent(InputEvent::OpenSettings) => open_settings(&mut settings_child, None),
                 Event::UserEvent(InputEvent::OpenEditor) => open_settings(&mut settings_child, Some("layout")),
-                Event::UserEvent(InputEvent::ToggleTopmost) => {
-                    theme.always_on_top = !theme.always_on_top;
-                    overlay.set_topmost(theme.always_on_top);
-                    if let Some(t) = &tray {
-                        t.set_topmost(theme.always_on_top);
-                    }
-                    let v = theme.always_on_top;
-                    if let Err(e) = Theme::patch_on_disk(|t| t.always_on_top = v) {
-                        vlog!("[tema] erro ao salvar sempre-no-topo: {e}");
-                    }
-                }
-                Event::UserEvent(InputEvent::ToggleObs) => {
-                    theme.obs_mode = !theme.obs_mode;
-                    overlay.set_obs_mode(theme.obs_mode);
-                    overlay.set_click_through(theme.locked);
-                    if let Some(t) = &tray {
-                        t.set_obs(theme.obs_mode);
-                    }
-                    let v = theme.obs_mode;
-                    if let Err(e) = Theme::patch_on_disk(|t| t.obs_mode = v) {
-                        vlog!("[tema] erro ao salvar modo OBS: {e}");
-                    }
-                    dirty = true;
-                }
-                Event::UserEvent(InputEvent::SendBack) => overlay.send_to_back(),
                 Event::UserEvent(InputEvent::BringFront) => overlay.bring_to_front(),
                 Event::UserEvent(InputEvent::ToggleLock) => {
                     theme.locked = !theme.locked;
-                    overlay.set_click_through(theme.locked);
                     if let Some(t) = &tray {
                         t.set_locked(theme.locked);
                     }
@@ -435,10 +424,10 @@ fn main() {
                                 pos_save_at = Some(Instant::now());
                             }
                         }
-                        (MouseButton::Right, ElementState::Released) if !theme.locked => {
+                        (MouseButton::Right, ElementState::Released) => {
                             drag = None;
                             // O menu roda em outra thread: o overlay segue atualizando enquanto ele está aberto
-                            tray::show_context_menu(ctx_proxy.clone(), theme.always_on_top, theme.obs_mode);
+                            tray::show_context_menu(ctx_proxy.clone(), theme.locked);
                         }
                         _ => {}
                     }
@@ -465,11 +454,6 @@ fn main() {
                 Event::AboutToWait => {
                     let now = Instant::now();
 
-                    if now >= next_top {
-                        overlay.keep_topmost();
-                        next_top = now + Duration::from_secs(1);
-                    }
-
                     // Rede de segurança: se o Windows diz que uma tecla/botão não está pressionado mas
                     // o overlay ainda mostra pressionado (um "soltar" perdido), solta.
                     if now >= next_resync {
@@ -481,6 +465,36 @@ fn main() {
                                 vlog!("[resync] 0x{i:03X} estava preso; solto");
                             }
                         }
+                    }
+
+                    // Resumo de desempenho no log (a cada 10 s, só com --verbose)
+                    if verbose && now >= next_perf {
+                        let wall = now.duration_since(p_wall0).as_secs_f64().max(0.001);
+                        let cpu = cpu_time_100ns();
+                        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f64;
+                        let cpu_pct = (cpu.saturating_sub(p_cpu0) as f64 / 1e7) / wall / cores * 100.0;
+                        let avg = |sum: f64, n: u32| if n > 0 { sum / n as f64 } else { 0.0 };
+                        vlog!(
+                            "[perf] {:.0}s: {} eventos | evento->tela: média {:.2} ms, máx {:.2} ms ({} quadros) | desenho: média {:.2} ms, máx {:.2} ms | CPU do kbview: {:.2}%",
+                            wall,
+                            p_events,
+                            avg(p_lat_sum, p_lat_n),
+                            p_lat_max,
+                            p_lat_n,
+                            avg(p_rnd_sum, p_rnd_n),
+                            p_rnd_max,
+                            cpu_pct
+                        );
+                        p_events = 0;
+                        p_lat_n = 0;
+                        p_rnd_n = 0;
+                        p_lat_sum = 0.0;
+                        p_lat_max = 0.0;
+                        p_rnd_sum = 0.0;
+                        p_rnd_max = 0.0;
+                        p_cpu0 = cpu;
+                        p_wall0 = now;
+                        next_perf = now + Duration::from_secs(10);
                     }
 
                     // Terminou de arrastar: grava a posição (relendo o arquivo, sem pisar no painel)
@@ -523,24 +537,10 @@ fn main() {
                                         new_theme.pos_y = theme.pos_y;
                                     }
                                     if new_theme.locked != theme.locked {
-                                        overlay.set_click_through(new_theme.locked);
                                         if let Some(t) = &tray {
                                             t.set_locked(new_theme.locked);
                                         }
                                         drag = None;
-                                    }
-                                    if new_theme.always_on_top != theme.always_on_top {
-                                        overlay.set_topmost(new_theme.always_on_top);
-                                        if let Some(t) = &tray {
-                                            t.set_topmost(new_theme.always_on_top);
-                                        }
-                                    }
-                                    if new_theme.obs_mode != theme.obs_mode {
-                                        overlay.set_obs_mode(new_theme.obs_mode);
-                                        overlay.set_click_through(new_theme.locked);
-                                        if let Some(t) = &tray {
-                                            t.set_obs(new_theme.obs_mode);
-                                        }
                                     }
                                     if font_changed(&theme, &new_theme) {
                                         overlay.apply_font(&new_theme);
@@ -587,28 +587,15 @@ fn main() {
                         quads.clear();
                         text_colors.clear();
 
-                        // Destravado e sem fundo: um véu quase invisível (2%) deixa a janela inteira
-                        // "agarrável" (pixels 100% transparentes deixam o mouse passar).
-                        let bg = if theme.obs_mode {
-                            // Modo OBS: fundo opaco de cor sólida (para o Chroma Key), sem cantos arredondados
-                            Some([theme.obs_color[0], theme.obs_color[1], theme.obs_color[2], 1.0])
-                        } else if theme.background[3] > 0.001 {
-                            Some(theme.background)
-                        } else if !theme.locked {
-                            Some([0.0, 0.0, 0.0, 0.02])
-                        } else {
-                            None
-                        };
-                        if let Some(bg) = bg {
-                            quads.push(Quad {
-                                rect: [0.0, 0.0, rl.width as f32, rl.height as f32],
-                                color: bg,
-                                radius: [if theme.obs_mode { 0.0 } else { 14.0 }; 4],
-                                border_color: [0.0; 4],
-                                border_width: 0.0,
-                                poly: [0, 0],
-                            });
-                        }
+                        // Fundo opaco de cor sólida (o Chroma Key do OBS remove essa cor)
+                        quads.push(Quad {
+                            rect: [0.0, 0.0, rl.width as f32, rl.height as f32],
+                            color: [theme.obs_color[0], theme.obs_color[1], theme.obs_color[2], 1.0],
+                            radius: [0.0; 4],
+                            border_color: [0.0; 4],
+                            border_width: 0.0,
+                            poly: [0, 0],
+                        });
 
                         for (i, k) in rl.keys.iter().enumerate() {
                             if k.code == BODY {
@@ -619,7 +606,7 @@ fn main() {
                                     color: theme.mouse_body,
                                     radius: k.radius.unwrap_or([theme.corner_radius; 4]),
                                     border_color: theme.border_up,
-                                    border_width: theme.border_width,
+                                    border_width: if k.style.no_border { 0.0 } else { theme.border_width },
                                     poly: qpoly,
                                 });
                                 continue;
@@ -642,6 +629,13 @@ fn main() {
                             } else {
                                 (theme.key_up, theme.key_down)
                             };
+                            // Bordas por tecla: "sem borda" zera sempre; "sem borda ao pressionar" zera só ao apertar
+                            let bw_up = if k.style.no_border { 0.0 } else { theme.border_width };
+                            let bw_down = if k.style.no_border || k.style.no_border_down {
+                                0.0
+                            } else {
+                                theme.border_width_down.unwrap_or(theme.border_width)
+                            };
                             let (qrect, qpoly) = quad_geom(k);
                             quads.push(Quad {
                                 rect: qrect,
@@ -649,8 +643,7 @@ fn main() {
                                 radius: k.radius.unwrap_or([theme.corner_radius; 4]),
                                 border_color: lerp4(theme.border_up, theme.border_down, *l),
                                 // Espessura: de `border_width` (solta) até `border_width_down` (pressionada)
-                                border_width: theme.border_width
-                                    + (theme.border_width_down.unwrap_or(theme.border_width) - theme.border_width) * *l,
+                                border_width: bw_up + (bw_down - bw_up) * *l,
                                 poly: qpoly,
                             });
                         }
@@ -658,15 +651,24 @@ fn main() {
                         let t_render = Instant::now();
                         overlay.render(&quads, &text_colors);
                         let spent = t_render.elapsed();
+                        if verbose {
+                            let ms = spent.as_secs_f64() * 1000.0;
+                            p_rnd_n += 1;
+                            p_rnd_sum += ms;
+                            p_rnd_max = p_rnd_max.max(ms);
+                        }
                         if spent > Duration::from_millis(30) {
                             vlog!("[render] lento: {:.1} ms", spent.as_secs_f64() * 1000.0);
                         }
 
                         if let Some(t) = pending.take() {
-                            vlog!(
-                                "   -> latência até entregar o frame ao DWM: {:.2} ms",
-                                t.elapsed().as_secs_f64() * 1000.0
-                            );
+                            let ms = t.elapsed().as_secs_f64() * 1000.0;
+                            if verbose {
+                                p_lat_n += 1;
+                                p_lat_sum += ms;
+                                p_lat_max = p_lat_max.max(ms);
+                            }
+                            vlog!("   -> latência até entregar o frame ao DWM: {:.2} ms", ms);
                         }
 
                         animating_prev = animating;
@@ -675,7 +677,7 @@ fn main() {
 
                     // Idle: dorme até o próximo tick (topmost / tema / fim do flash da roda).
                     // Animando: ~60 FPS.
-                    let mut wake = next_top.min(next_theme_check);
+                    let mut wake = next_theme_check;
                     for t in wheel_until.iter().flatten() {
                         wake = wake.min(*t);
                     }
@@ -684,6 +686,9 @@ fn main() {
                     }
                     if down.iter().any(|d| *d) {
                         wake = wake.min(next_resync); // só confere enquanto há algo pressionado
+                    }
+                    if verbose {
+                        wake = wake.min(next_perf);
                     }
                     elwt.set_control_flow(if dirty {
                         ControlFlow::WaitUntil(now + Duration::from_millis(16))

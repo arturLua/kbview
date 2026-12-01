@@ -1516,6 +1516,13 @@ impl Editor {
                     });
                         ui.separator();
                         opt_f32(ui, "Tamanho do texto (x)", &mut k.style.font_scale, 1.0, 0.1..=3.0, 0.05);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(&mut k.style.no_border, "Sem borda");
+                            ui.add_enabled(
+                                !k.style.no_border,
+                                egui::Checkbox::new(&mut k.style.no_border_down, "Sem borda ao pressionar"),
+                            );
+                        });
                     });
                 }
                 ui.label(

@@ -39,11 +39,8 @@ pub enum InputEvent {
     /// Enviados pelo menu da bandeja (ver tray.rs)
     OpenSettings,
     OpenEditor, // abre o painel direto na aba Layout
-    ToggleLock, // trava/destrava a posição (click-through)
-    ToggleTopmost, // liga/desliga "sempre no topo"
-    ToggleObs,  // liga/desliga o Modo OBS (janela comum com fundo sólido)
-    SendBack,   // manda o overlay para trás das outras janelas
-    BringFront, // traz o overlay para a frente (sem tirar o foco)
+    ToggleLock, // trava/destrava a posição (impede arrastar a janela)
+    BringFront, // traz a janela para a frente das outras
     Quit,
 }
 
