@@ -1,6 +1,6 @@
 # Build do Cargo
 /target/
-
+/dist/
 # Símbolos de debug do MSVC
 *.pdb
 
@@ -29,3 +29,12 @@ desktop.ini
 # NOTA: Cargo.lock NÃO é ignorado de propósito.
 # Este projeto é um binário, e commitar o lock garante builds reproduzíveis
 # com as mesmas versões de crates (importante aqui: wgpu e winit mudam de API).
+
+# Arquivos que o app cria ao lado do .exe (config pessoal)
+/theme.json
+/layouts/
+/kbview-tab.txt
+
+# Pacotes de distribuição (vão em GitHub Releases, não em commits)
+*.zip
+*.tmp

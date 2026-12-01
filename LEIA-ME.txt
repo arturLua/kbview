@@ -1,0 +1,21 @@
+kbview - overlay de teclado e mouse
+
+COMO USAR
+1. Extraia esta pasta para um lugar onde voce possa gravar (Documentos, Downloads...).
+   NAO coloque em "Arquivos de Programas".
+2. Abra o kbview.exe. Um icone aparece na bandeja do sistema (perto do relogio).
+3. Clique com o botao direito no icone (ou na janela do overlay) para abrir as
+   Propriedades, editar o layout, travar a posicao ou sair.
+
+NO OBS
+Fonte "Captura de Janela" (metodo BitBlt) + filtro Chroma Key com a cor de fundo
+configurada em Propriedades > Cores > Fundo do overlay.
+
+SAIDA DE EMERGENCIA
+LCtrl + LShift + F12 fecha o programa.
+
+AVISOS
+- O Windows pode mostrar "O Windows protegeu o computador" por o programa nao ser
+  assinado: clique em "Mais informacoes" > "Executar assim mesmo".
+- O programa le o teclado e o mouse globalmente para mostrar o que voce aperta.
+  Alguns antivirus podem desconfiar; ele nao envia nada para a internet.
