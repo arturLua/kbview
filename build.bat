@@ -2,7 +2,7 @@
 setlocal
 REM ====== CONFIGURE AQUI: nome do .exe gerado (campo "name" do Cargo.toml) ======
 set EXE_NAME=kbview
-set VERSION=1.0
+set VERSION=0.1.0
 
 echo.
 echo === Compilando (release)... ===
