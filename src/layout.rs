@@ -75,6 +75,9 @@ pub struct KeyStyle {
     /// Multiplica o tamanho da fonte do tema (1.0 = igual).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_scale: Option<f32>,
+    /// Multiplica o tamanho da fonte (de pressionada) do tema. None = usa a mesma escala da tecla solta.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_scale_down: Option<f32>,
     /// true = esta tecla não tem borda nenhuma (nem solta, nem pressionada).
     #[serde(default, skip_serializing_if = "is_false")]
     pub no_border: bool,

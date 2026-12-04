@@ -185,6 +185,25 @@ impl App {
                     st::setting_label(ui, "Tamanho", None);
                     ui.add(egui::Slider::new(&mut self.theme.font_size, 8.0_f32..=48.0_f32).suffix(" px"));
                     ui.end_row();
+
+                    st::setting_label(
+                        ui,
+                        "Tamanho ao pressionar",
+                        Some("Vale para todas as teclas. Cada tecla pode ter o seu em Avançado"),
+                    );
+                    ui.horizontal(|ui| {
+                        let mut down = self.theme.font_size_down.unwrap_or(self.theme.font_size);
+                        if ui
+                            .add(egui::Slider::new(&mut down, 8.0_f32..=48.0_f32).suffix(" px"))
+                            .changed()
+                        {
+                            self.theme.font_size_down = Some(down);
+                        }
+                        if ui.small_button("Igual ao solto").clicked() {
+                            self.theme.font_size_down = None;
+                        }
+                    });
+                    ui.end_row();
                 });
             ui.add_space(4.0);
             ui.label(

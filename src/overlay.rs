@@ -49,8 +49,11 @@ const ATTRS: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
 /// Texto já modelado (shaped) e posicionado; só a cor muda a cada frame.
 struct Label {
     buffer: Buffer,
-    left: f32,
-    top: f32,
+    cx: f32,    // centro da tecla
+    cy: f32,
+    lw: f32,    // largura/altura do texto no tamanho "solto"
+    lh: f32,
+    ratio: f32, // tamanho pressionada / tamanho solta (já limitado para caber na tecla)
     bounds: [i32; 4],
 }
 
@@ -81,8 +84,9 @@ pub struct Overlay {
     family: Option<String>,
     face_pos: Option<usize>,
     font_size: f32,
+    font_size_down: f32,
     loaded_font: Option<(String, String)>, // (caminho do arquivo, família)
-    label_items: Vec<(String, [f32; 4], f32)>, // (texto, retângulo, escala da fonte)
+    label_items: Vec<(String, [f32; 4], f32, f32)>, // (texto, retângulo, escala solta, escala pressionada)
     labels: Vec<Label>,
 }
 
@@ -255,6 +259,7 @@ impl Overlay {
             family: None,
             face_pos: None,
             font_size: 16.0,
+            font_size_down: 16.0,
             loaded_font: None,
             label_items: Vec::new(),
             labels: Vec::new(),
@@ -386,6 +391,7 @@ impl Overlay {
         self.face_pos = family.as_deref().and_then(|f| self.pick_face_pos(f, t.font_weight));
         self.family = family;
         self.font_size = t.font_size.clamp(6.0, 120.0);
+        self.font_size_down = t.font_size_down.unwrap_or(t.font_size).clamp(6.0, 120.0);
         self.rebuild_labels();
     }
 
@@ -407,9 +413,10 @@ impl Overlay {
     }
 
     /// Define os textos (um por tecla, na mesma ordem das cores passadas em `render`).
-    /// `rect` = [x, y, w, h] em pixels. O texto é centralizado e encolhe se não couber.
-    pub fn set_labels(&mut self, items: &[(&str, [f32; 4], f32)]) {
-        self.label_items = items.iter().map(|(t, r, s)| (t.to_string(), *r, *s)).collect();
+    /// `items` = (texto, [x, y, w, h] em pixels, escala solta, escala pressionada).
+    /// O texto é centralizado e encolhe se não couber.
+    pub fn set_labels(&mut self, items: &[(&str, [f32; 4], f32, f32)]) {
+        self.label_items = items.iter().map(|(t, r, s, sd)| (t.to_string(), *r, *s, *sd)).collect();
         self.rebuild_labels();
     }
 
@@ -417,6 +424,7 @@ impl Overlay {
         self.labels.clear();
         let items = std::mem::take(&mut self.label_items);
         let base = self.font_size;
+        let base_down = self.font_size_down;
 
         // O cosmic-text só usa uma face se peso/largura/estilo baterem EXATAMENTE com o pedido;
         // então pedimos os mesmos valores da face escolhida (ex.: Medium/Condensed).
@@ -429,8 +437,9 @@ impl Overlay {
                 .map(|f| (f.weight, f.stretch, f.style))
         });
 
-        for (text, r, scale) in &items {
+        for (text, r, scale, scale_down) in &items {
             let mut size = base * scale.max(0.1);
+            let down_req = base_down * scale_down.max(0.1);
             let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, size * 1.25));
             buffer.set_size(&mut self.font_system, 600.0, 200.0);
 
@@ -454,10 +463,16 @@ impl Overlay {
                 lw = measure(&buffer);
             }
 
+            // Pressionada: tamanho pedido / tamanho atual, sem passar da largura da tecla
+            let ratio = (down_req / size).min(avail.max(1.0) / lw.max(1e-3));
+
             self.labels.push(Label {
                 buffer,
-                left: r[0] + (r[2] - lw) / 2.0,
-                top: r[1] + (r[3] - size * 1.25) / 2.0,
+                cx: r[0] + r[2] / 2.0,
+                cy: r[1] + r[3] / 2.0,
+                lw,
+                lh: size * 1.25,
+                ratio,
                 bounds: [r[0] as i32, r[1] as i32, (r[0] + r[2]) as i32, (r[1] + r[3]) as i32],
             });
         }
@@ -471,17 +486,19 @@ impl Overlay {
         }
     }
 
-    pub fn render(&mut self, quads: &[Quad], text_colors: &[[f32; 4]]) {
+    pub fn render(&mut self, quads: &[Quad], text_colors: &[[f32; 4]], text_levels: &[f32]) {
         let n = quads.len().min(MAX_QUADS as usize);
         self.queue.write_buffer(&self.quad_buf, 0, bytemuck::cast_slice(&quads[..n]));
 
         let areas = self.labels.iter().enumerate().map(|(i, l)| {
             let c = text_colors.get(i).copied().unwrap_or([1.0; 4]);
+            let lv = text_levels.get(i).copied().unwrap_or(0.0);
+            let s = 1.0 + (l.ratio - 1.0) * lv; // anima junto com o fade da tecla
             TextArea {
                 buffer: &l.buffer,
-                left: l.left,
-                top: l.top,
-                scale: 1.0,
+                left: l.cx - l.lw * s / 2.0,
+                top: l.cy - l.lh * s / 2.0,
+                scale: s,
                 bounds: TextBounds {
                     left: l.bounds[0],
                     top: l.bounds[1],

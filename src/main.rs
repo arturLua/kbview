@@ -138,6 +138,7 @@ fn font_changed(a: &Theme, b: &Theme) -> bool {
         || a.font_file != b.font_file
         || a.font_weight != b.font_weight
         || a.font_size != b.font_size
+        || a.font_size_down != b.font_size_down
 }
 
 fn exe_dir() -> PathBuf {
@@ -237,7 +238,11 @@ fn apply_layout(overlay: &mut Overlay, rl: &ResolvedLayout, level: &mut Vec<f32>
     overlay.set_labels(
         &rl.keys
             .iter()
-            .map(|k| (k.label.as_str(), k.rect, k.style.font_scale.unwrap_or(1.0)))
+            .map(|k| {
+                let up = k.style.font_scale.unwrap_or(1.0);
+                let down = k.style.font_scale_down.unwrap_or(up);
+                (k.label.as_str(), k.rect, up, down)
+            })
             .collect::<Vec<_>>(),
     );
     level.clear();
@@ -319,6 +324,7 @@ fn main() {
     let mut wheel_until: [Option<Instant>; 2] = [None, None];
     let mut quads: Vec<Quad> = Vec::with_capacity(rl.keys.len() + 1);
     let mut text_colors: Vec<[f32; 4]> = Vec::with_capacity(rl.keys.len());
+    let mut text_levels: Vec<f32> = Vec::with_capacity(rl.keys.len());
 
     let mut dirty = true;
     let mut animating_prev = false;
@@ -586,6 +592,7 @@ fn main() {
                         let mut animating = false;
                         quads.clear();
                         text_colors.clear();
+                        text_levels.clear();
 
                         // Fundo opaco de cor sólida (o Chroma Key do OBS remove essa cor)
                         quads.push(Quad {
@@ -600,6 +607,7 @@ fn main() {
                         for (i, k) in rl.keys.iter().enumerate() {
                             if k.code == BODY {
                                 text_colors.push([0.0; 4]); // mantém os índices alinhados com os labels
+                                text_levels.push(0.0);
                                 let (qrect, qpoly) = quad_geom(k);
                                 quads.push(Quad {
                                     rect: qrect,
@@ -623,6 +631,7 @@ fn main() {
                                 animating = true;
                             }
                             text_colors.push(lerp4(theme.text_up, theme.text_down, *l));
+                            text_levels.push(*l);
                             // Botões do mouse e roda têm cores próprias no tema (aba Cores > Mouse)
                             let (fill_up, fill_down) = if k.code >= 0x200 {
                                 (theme.mouse_up, theme.mouse_down)
@@ -649,7 +658,7 @@ fn main() {
                         }
 
                         let t_render = Instant::now();
-                        overlay.render(&quads, &text_colors);
+                        overlay.render(&quads, &text_colors, &text_levels);
                         let spent = t_render.elapsed();
                         if verbose {
                             let ms = spent.as_secs_f64() * 1000.0;

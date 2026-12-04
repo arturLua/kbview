@@ -260,6 +260,7 @@ fn draw_key(
     border: [f32; 4],
     border_w: f32,
     text: [f32; 4],
+    text_px: f32,
     caption: &str,
 ) {
     let key = 56.0_f32;
@@ -279,7 +280,7 @@ fn draw_key(
     } else {
         p.rect_filled(r, Rounding::same(radius), col(fill));
     }
-    p.text(center, Align2::CENTER_CENTER, "A", FontId::proportional(22.0), col(text));
+    p.text(center, Align2::CENTER_CENTER, "A", FontId::proportional(text_px), col(text));
     p.text(
         center + vec2(0.0, key / 2.0 + 14.0),
         Align2::CENTER_CENTER,
@@ -304,6 +305,7 @@ pub fn key_preview(ui: &mut egui::Ui, t: &Theme, _backdrop: u8) {
     );
 
     let cy = rect.center().y - 10.0;
+    let down_px = (22.0 * t.font_size_down.unwrap_or(t.font_size) / t.font_size.max(1.0)).clamp(8.0, 40.0);
     draw_key(
         &p,
         t,
@@ -312,6 +314,7 @@ pub fn key_preview(ui: &mut egui::Ui, t: &Theme, _backdrop: u8) {
         t.border_up,
         t.border_width,
         t.text_up,
+        22.0,
         "solta",
     );
     draw_key(
@@ -322,6 +325,7 @@ pub fn key_preview(ui: &mut egui::Ui, t: &Theme, _backdrop: u8) {
         t.border_down,
         t.border_width_down.unwrap_or(t.border_width),
         t.text_down,
+        down_px,
         "pressionada",
     );
 }

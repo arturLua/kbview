@@ -1516,6 +1516,15 @@ impl Editor {
                     });
                         ui.separator();
                         opt_f32(ui, "Tamanho do texto (x)", &mut k.style.font_scale, 1.0, 0.1..=3.0, 0.05);
+                        let down_default = k.style.font_scale.unwrap_or(1.0);
+                        opt_f32(
+                            ui,
+                            "Tamanho do texto pressionada (x)",
+                            &mut k.style.font_scale_down,
+                            down_default,
+                            0.1..=3.0,
+                            0.05,
+                        );
                         ui.horizontal_wrapped(|ui| {
                             ui.checkbox(&mut k.style.no_border, "Sem borda");
                             ui.add_enabled(

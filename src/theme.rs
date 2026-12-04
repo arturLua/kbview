@@ -14,6 +14,8 @@ pub struct Theme {
     pub font_file: Option<String>,   // se preenchido, tem prioridade sobre a família
     pub font_weight: u16,            // 100..900 (400 = normal, 700 = negrito)
     pub font_size: f32,
+    /// Tamanho da fonte com a tecla pressionada (None = igual ao da tecla solta).
+    pub font_size_down: Option<f32>,
 
     // Cores
     pub background: [f32; 4],
@@ -55,6 +57,7 @@ impl Default for Theme {
             font_file: None,
             font_weight: 400,
             font_size: 16.0,
+            font_size_down: None,
             background: [0.0, 0.0, 0.0, 0.0],
             key_up: [0.12, 0.12, 0.14, 0.70],
             key_down: [0.00, 0.67, 1.00, 0.95],
