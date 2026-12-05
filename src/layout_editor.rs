@@ -278,7 +278,7 @@ fn key_from_pick(p: Pick, x: f32) -> KeyDef {
 /// Faixa com fundo sutil, usada nas linhas de opções do editor.
 fn panel(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::none()
-        .fill(st::SURFACE)
+        .fill(st::BG)
         .stroke(Stroke::new(1.0_f32, st::BORDER))
         .rounding(Rounding::same(10.0))
         .inner_margin(egui::Margin::symmetric(14.0, 10.0))
@@ -593,26 +593,32 @@ impl Editor {
         }
     }
 
-    pub fn ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        theme: &mut Theme,
-        status: &mut String,
-        layouts: &mut Vec<String>,
-    ) {
-        // Trocou o layout ativo (aqui ou por "Criar cópia"): grava o anterior e carrega o novo
+    /// Chamado a cada quadro, em qualquer aba: se o layout ativo mudou, grava o anterior e
+    /// carrega o novo.
+    pub fn begin(&mut self, theme: &Theme) {
         if self.loaded_name != theme.layout {
             self.flush();
             let name = theme.layout.clone();
             self.load(&name);
         }
-
-        self.shortcuts(ui.ctx());
         self.theme_radius = theme.corner_radius;
-        self.top_bar(ui, theme, status, layouts);
-        self.copy_row(ui, theme, status, layouts);
-        self.general_row(ui);
-        ui.add_space(2.0);
+    }
+
+    /// Layout carregado (usado pela pré-visualização das outras abas).
+    pub fn layout(&self) -> Option<&Layout> {
+        self.layout.as_ref()
+    }
+
+    /// Histórico e salvamento automático. Chamar uma vez por quadro, depois de desenhar.
+    pub fn end(&mut self, ctx: &egui::Context, status: &mut String) {
+        self.track_history(ctx);
+        self.autosave(ctx, status);
+    }
+
+    /// Área de edição (canvas). Só é desenhada na aba Layout; os atalhos (Ctrl+Z, Ctrl+C...)
+    /// também só valem lá.
+    pub fn canvas_ui(&mut self, ui: &mut egui::Ui, height: f32) {
+        self.shortcuts(ui.ctx());
 
         let Some(layout_ref) = self.layout.as_ref() else {
             if let Some(e) = &self.error {
@@ -627,29 +633,17 @@ impl Editor {
             let w = (mx * layout_ref.pitch.max(8.0) - layout_ref.gap + 2.0 * layout_ref.margin).max(1.0);
             self.zoom = ((ui.available_width() - 30.0) / w).clamp(0.4, 1.5);
         }
-        let new_x = extents(layout_ref).0 + 0.25;
 
-        self.toolbar(ui, new_x);
-
-        // ---- Canvas (reserva espaço para o painel da tecla selecionada) ----
-        let extra = if self.selected.is_some() && self.show_adv { 100.0 } else { 0.0 };
-        let canvas_h = (ui.available_height() - 240.0 - extra).clamp(150.0, 520.0);
         egui::ScrollArea::both()
             .id_source("canvas_scroll")
-            .max_height(canvas_h)
+            .max_height(height)
             .auto_shrink([false, false])
             .drag_to_scroll(false)
             .show(ui, |ui| self.canvas(ui));
-
-        // ---- Tecla selecionada ----
-        self.properties(ui);
-
-        self.track_history(ui.ctx());
-        self.autosave(ui.ctx(), status);
     }
 
-    /// Linha de cima: escolha do layout + menu "Mais..." com o que se usa pouco.
-    fn top_bar(
+    /// Cartão "Layout": desfazer/refazer e ações sobre o arquivo do layout.
+    pub fn actions_ui(
         &mut self,
         ui: &mut egui::Ui,
         theme: &mut Theme,
@@ -660,69 +654,72 @@ impl Editor {
         let can_undo = !self.undo_stack.is_empty() || self.committed.as_ref() != self.layout.as_ref();
         let can_redo = !self.redo_stack.is_empty();
         let (mut do_undo, mut do_redo) = (false, false);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Layout:").color(st::TEXT_DIM));
-            egui::ComboBox::from_id_source("layout")
-                .width(220.0)
-                .selected_text(theme.layout.clone())
-                .show_ui(ui, |ui| {
-                    for name in layouts.iter() {
-                        if ui.selectable_label(theme.layout == *name, name).clicked() {
-                            theme.layout = name.clone();
-                        }
-                    }
-                });
+        let w = ui.available_width();
+        let half = ((w - ui.spacing().item_spacing.x) / 2.0).max(60.0);
 
-            if ui.add_enabled(can_undo, egui::Button::new("Desfazer")).on_hover_text("Ctrl+Z").clicked() {
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(can_undo, egui::Button::new("Desfazer").min_size(vec2(half, 30.0)))
+                .on_hover_text("Ctrl+Z")
+                .clicked()
+            {
                 do_undo = true;
             }
             if ui
-                .add_enabled(can_redo, egui::Button::new("Refazer"))
+                .add_enabled(can_redo, egui::Button::new("Refazer").min_size(vec2(half, 30.0)))
                 .on_hover_text("Ctrl+Y (ou Ctrl+Shift+Z)")
                 .clicked()
             {
                 do_redo = true;
             }
-
-            ui.menu_button("Mais...", |ui| {
-                if ui.button("Criar cópia deste layout...").clicked() {
-                    self.show_copy = true;
-                    ui.close_menu();
-                }
-                if ui.button("Ajustes gerais (tamanho, espaço, margem)").clicked() {
-                    self.show_general = !self.show_general;
-                    ui.close_menu();
-                }
-                if ui
-                    .add_enabled(builtin.is_some(), egui::Button::new("Restaurar ao padrão"))
-                    .clicked()
-                {
-                    if let Some(b) = builtin {
-                        self.layout = Some(b);
-                        self.selected = None;
-                        self.zoom = 0.0;
-                        *status = "Layout restaurado ao padrão.".to_string();
-                    }
-                    ui.close_menu();
-                }
-                ui.separator();
-                if ui.button("Abrir pasta dos layouts").clicked() {
-                    let _ = std::process::Command::new("explorer").arg(Layout::dir()).spawn();
-                    ui.close_menu();
-                }
-                if ui.button("Atualizar lista").clicked() {
-                    *layouts = Layout::list();
-                    ui.close_menu();
-                }
-            });
         });
-        ui.add_space(4.0);
+
+        let full = vec2(w, 30.0);
+        if ui.add(egui::Button::new("Criar cópia deste layout...").min_size(full)).clicked() {
+            self.show_copy = !self.show_copy;
+        }
+        if ui
+            .add(egui::Button::new("Ajustes gerais (tamanho, espaço, margem)").min_size(full))
+            .clicked()
+        {
+            self.show_general = !self.show_general;
+        }
+        if ui
+            .add_enabled(builtin.is_some(), egui::Button::new("Restaurar ao padrão").min_size(full))
+            .clicked()
+        {
+            if let Some(b) = builtin {
+                self.layout = Some(b);
+                self.selected = None;
+                self.zoom = 0.0;
+                *status = "Layout restaurado ao padrão.".to_string();
+            }
+        }
+        ui.horizontal(|ui| {
+            if ui.add(egui::Button::new("Abrir pasta").min_size(vec2(half, 28.0))).clicked() {
+                let _ = std::process::Command::new("explorer").arg(Layout::dir()).spawn();
+            }
+            if ui.add(egui::Button::new("Atualizar lista").min_size(vec2(half, 28.0))).clicked() {
+                *layouts = Layout::list();
+            }
+        });
+
+        self.copy_row(ui, theme, status, layouts);
+        self.general_row(ui);
+
         if do_undo {
             self.undo();
         }
         if do_redo {
             self.redo();
         }
+    }
+
+    /// Cartão "Ferramentas": adicionar, grade e zoom.
+    pub fn tools_ui(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().slider_width = (ui.available_width() - 70.0).clamp(60.0, 200.0);
+        let new_x = self.layout.as_ref().map_or(0.0, |l| extents(l).0 + 0.25);
+        self.toolbar(ui, new_x);
     }
 
     /// Linha que aparece só quando se pede "Criar cópia".
@@ -739,11 +736,11 @@ impl Editor {
         let mut create = false;
         let mut cancel = false;
         panel(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Nome do novo layout:");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_name)
-                        .desired_width(180.0)
+                        .desired_width(130.0)
                         .hint_text("meu-layout"),
                 );
                 if ui.button("Criar cópia").clicked() {
@@ -817,7 +814,7 @@ impl Editor {
         let mut add_many: Option<Vec<KeyDef>> = None;
         let mut paste_req = false;
 
-        ui.horizontal(|ui| {
+        ui.vertical(|ui| {
             ui.menu_button("+ Adicionar", |ui| {
                 if ui.button("Mouse completo (desenho)").clicked() {
                     add_many = Some(layout::mouse_parts(new_x, 0.0));
@@ -840,8 +837,10 @@ impl Editor {
                 self.snap = if grid { 0.25 } else { 0.0 };
             }
             ui.separator();
-            ui.label("Zoom:");
-            ui.add(egui::Slider::new(&mut self.zoom, 0.3..=2.0).show_value(false));
+            ui.horizontal(|ui| {
+                ui.label("Zoom:");
+                ui.add(egui::Slider::new(&mut self.zoom, 0.3..=2.0).show_value(false));
+            });
         });
         ui.add_space(4.0);
 
@@ -1390,7 +1389,7 @@ impl Editor {
     }
 
     /// Painel da tecla selecionada: o básico sempre visível, o técnico em "Avançado".
-    fn properties(&mut self, ui: &mut egui::Ui) {
+    pub fn properties_ui(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         let Some(layout) = self.layout.as_mut() else { return };
         let Some(i) = self.selected.filter(|&i| i < layout.keys.len()) else {
@@ -1416,7 +1415,7 @@ impl Editor {
             let k = &mut layout.keys[i];
             panel(ui, |ui| {
                 // ---- Linha 1: o que a tecla é ----
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if k.body {
                         ui.label(RichText::new("Silhueta do mouse (decorativa, não reage a cliques)").strong());
                     } else {

@@ -1,5 +1,8 @@
 //! Painel de propriedades. Roda quando o app é iniciado com `--config`
 //! (o menu da bandeja faz isso). Edita o theme.json; o overlay recarrega sozinho.
+//!
+//! Estrutura da janela: barra superior (marca, abas, ação), coluna lateral com os layouts,
+//! pré-visualização ao vivo do teclado e, embaixo, uma linha de cartões com os ajustes da aba.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -13,6 +16,26 @@ use crate::theme::Theme;
 use crate::ui_style as st;
 
 pub const TITLE: &str = "kbview - Propriedades";
+
+/// Altura da área de conteúdo dos cartões.
+const BODY_H: f32 = 270.0;
+/// Largura das extremidades da barra superior (marca e ação): iguais, para centralizar as abas.
+const TOP_SIDE_W: f32 = 210.0;
+
+#[cfg(windows)]
+fn maximize_window() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, ShowWindow, SW_MAXIMIZE};
+    let title: Vec<u16> = TITLE.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        if hwnd != 0 {
+            ShowWindow(hwnd, SW_MAXIMIZE);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn maximize_window() {}
 
 /// Arquivo pelo qual o overlay pede ao painel para abrir numa aba ("layout", "font"...).
 fn tab_file() -> PathBuf {
@@ -35,19 +58,39 @@ enum Tab {
     Layout,
 }
 
+impl Tab {
+    fn index(self) -> usize {
+        match self {
+            Tab::Font => 0,
+            Tab::Colors => 1,
+            Tab::Look => 2,
+            Tab::Layout => 3,
+        }
+    }
+
+    fn from_index(i: usize) -> Tab {
+        match i {
+            0 => Tab::Font,
+            1 => Tab::Colors,
+            2 => Tab::Look,
+            _ => Tab::Layout,
+        }
+    }
+}
+
 struct App {
     theme: Theme,
     saved: Theme,
     fonts: Vec<String>,
     layouts: Vec<String>,
     editor: Editor,
-    preview_bg: u8,
     filter: String,
     tab: Tab,
     dirty_since: Option<Instant>,
     status: String,
     file_mtime: Option<SystemTime>,
     next_poll: Instant,
+    frames: u32,
 }
 
 impl App {
@@ -70,13 +113,13 @@ impl App {
             fonts: set.into_iter().collect(),
             layouts: Layout::list(),
             editor: Editor::new(),
-            preview_bg: 0,
             filter: String::new(),
             tab: Tab::Font,
             dirty_since: None,
-            status: format!("Arquivo: {}", Theme::path().display()),
+            status: "Pronto. As alterações são salvas automaticamente.".to_string(),
             file_mtime: mtime(&Theme::path()),
             next_poll: Instant::now(),
+            frames: 0,
         }
     }
 
@@ -110,258 +153,255 @@ impl App {
     // ------------------------------------------------------------------ páginas
 
     fn page_font(&mut self, ui: &mut egui::Ui) {
-        st::page_header(ui, "Fonte", "Tipografia usada nos nomes das teclas.");
+        let w = st::col_widths(ui, &[1.0, 1.0, 1.0]);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = st::CARD_GAP;
 
-        st::card(ui, "Família", |ui| {
-            egui::Grid::new("font_family_grid")
-                .num_columns(2)
-                .spacing([24.0_f32, 14.0_f32])
-                .min_col_width(170.0)
-                .show(ui, |ui| {
-                    st::setting_label(ui, "Fonte instalada", Some("Escolha uma fonte do sistema"));
-                    let selected = self
-                        .theme
-                        .font_family
-                        .clone()
-                        .unwrap_or_else(|| "(padrão do sistema)".to_string());
-                    egui::ComboBox::from_id_source("family")
-                        .width(300.0)
-                        .selected_text(selected)
-                        .show_ui(ui, |ui| {
-                            ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Buscar fonte..."));
-                            ui.separator();
-                            let filter = self.filter.to_lowercase();
-                            if ui
-                                .selectable_label(self.theme.font_family.is_none(), "(padrão do sistema)")
-                                .clicked()
-                            {
-                                self.theme.font_family = None;
-                            }
-                            for name in &self.fonts {
-                                if !filter.is_empty() && !name.to_lowercase().contains(&filter) {
-                                    continue;
-                                }
-                                let is_sel = self.theme.font_family.as_deref() == Some(name.as_str());
-                                if ui.selectable_label(is_sel, name).clicked() {
-                                    self.theme.font_family = Some(name.clone());
-                                }
-                            }
-                        });
-                    ui.end_row();
-
-                    st::setting_label(ui, "Arquivo de fonte", Some(".ttf ou .otf (opcional)"));
-                    ui.vertical(|ui| {
-                        let mut s = self.theme.font_file.clone().unwrap_or_default();
+            st::section(ui, w[0], "Família", BODY_H, |ui| {
+                st::field_label(ui, "Fonte instalada", Some("Escolha uma fonte do sistema"));
+                let selected = self
+                    .theme
+                    .font_family
+                    .clone()
+                    .unwrap_or_else(|| "(padrão do sistema)".to_string());
+                egui::ComboBox::from_id_source("family")
+                    .width((ui.available_width() - 12.0).max(80.0))
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Buscar fonte..."));
+                        ui.separator();
+                        let filter = self.filter.to_lowercase();
                         if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut s)
-                                    .desired_width(300.0)
-                                    .hint_text("Ex.: C:\\Fontes\\MinhaFonte.ttf"),
-                            )
-                            .changed()
+                            .selectable_label(self.theme.font_family.is_none(), "(padrão do sistema)")
+                            .clicked()
                         {
-                            self.theme.font_file = if s.trim().is_empty() { None } else { Some(s) };
+                            self.theme.font_family = None;
                         }
-                        ui.label(
-                            RichText::new("Se preenchido, tem prioridade sobre a fonte instalada.")
-                                .small()
-                                .color(st::TEXT_DIM),
-                        );
-                    });
-                    ui.end_row();
-                });
-        });
-
-        st::card(ui, "Estilo", |ui| {
-            egui::Grid::new("font_style_grid")
-                .num_columns(2)
-                .spacing([24.0_f32, 14.0_f32])
-                .min_col_width(170.0)
-                .show(ui, |ui| {
-                    st::setting_label(ui, "Peso", Some("400 = normal, 700 = negrito"));
-                    ui.add(egui::Slider::new(&mut self.theme.font_weight, 100_u16..=900_u16).step_by(100.0));
-                    ui.end_row();
-
-                    st::setting_label(ui, "Tamanho", None);
-                    ui.add(egui::Slider::new(&mut self.theme.font_size, 8.0_f32..=48.0_f32).suffix(" px"));
-                    ui.end_row();
-
-                    st::setting_label(
-                        ui,
-                        "Tamanho ao pressionar",
-                        Some("Vale para todas as teclas. Cada tecla pode ter o seu em Avançado"),
-                    );
-                    ui.horizontal(|ui| {
-                        let mut down = self.theme.font_size_down.unwrap_or(self.theme.font_size);
-                        if ui
-                            .add(egui::Slider::new(&mut down, 8.0_f32..=48.0_f32).suffix(" px"))
-                            .changed()
-                        {
-                            self.theme.font_size_down = Some(down);
-                        }
-                        if ui.small_button("Igual ao solto").clicked() {
-                            self.theme.font_size_down = None;
+                        for name in &self.fonts {
+                            if !filter.is_empty() && !name.to_lowercase().contains(&filter) {
+                                continue;
+                            }
+                            let is_sel = self.theme.font_family.as_deref() == Some(name.as_str());
+                            if ui.selectable_label(is_sel, name).clicked() {
+                                self.theme.font_family = Some(name.clone());
+                            }
                         }
                     });
-                    ui.end_row();
-                });
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("O peso só faz diferença se a família tiver várias versões (Regular, Bold...).")
-                    .small()
-                    .color(st::TEXT_DIM),
-            );
+                ui.add_space(4.0);
+                st::hint(
+                    ui,
+                    "A pré-visualização usa a fonte do painel. O overlay usa a fonte escolhida aqui.",
+                );
+            });
+
+            st::section(ui, w[1], "Tamanho", BODY_H, |ui| {
+                st::field_label(ui, "Tamanho", None);
+                st::slider_row(ui, &mut self.theme.font_size, 8.0..=48.0, 0.5, " px");
+                ui.add_space(4.0);
+
+                let mut diff = self.theme.font_size_down.is_some();
+                if st::toggle_row(ui, "Tamanho ao pressionar", &mut diff) {
+                    self.theme.font_size_down = if diff { Some(self.theme.font_size) } else { None };
+                }
+                if let Some(d) = self.theme.font_size_down.as_mut() {
+                    st::slider_row(ui, d, 8.0..=48.0, 0.5, " px");
+                }
+                st::hint(
+                    ui,
+                    "Vale para todas as teclas. Cada tecla pode ter o seu em Layout > Avançado.",
+                );
+            });
+
+            st::section(ui, w[2], "Peso e arquivo", BODY_H, |ui| {
+                st::field_label(ui, "Peso", Some("400 = normal, 700 = negrito"));
+                let mut weight = self.theme.font_weight as f32;
+                if st::slider_row(ui, &mut weight, 100.0..=900.0, 100.0, "") {
+                    self.theme.font_weight = weight.round().clamp(100.0, 900.0) as u16;
+                }
+                st::hint(ui, "O peso só faz diferença se a família tiver várias versões (Regular, Bold...).");
+                ui.add_space(6.0);
+
+                st::field_label(ui, "Arquivo de fonte", Some(".ttf ou .otf (opcional)"));
+                let mut s = self.theme.font_file.clone().unwrap_or_default();
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut s)
+                            .desired_width((ui.available_width() - 12.0).max(80.0))
+                            .hint_text("Ex.: C:\\Fontes\\MinhaFonte.ttf"),
+                    )
+                    .changed()
+                {
+                    self.theme.font_file = if s.trim().is_empty() { None } else { Some(s) };
+                }
+                st::hint(ui, "Se preenchido, tem prioridade sobre a fonte instalada.");
+            });
         });
     }
 
     fn page_colors(&mut self, ui: &mut egui::Ui) {
-        st::page_header(ui, "Cores", "Cores das teclas, do texto, das bordas e do fundo do overlay.");
+        let w = st::col_widths(ui, &[1.0, 1.0, 1.0]);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = st::CARD_GAP;
 
-        let mut nohboard = false;
-        st::card(ui, "Visual pronto", |ui| {
-            ui.horizontal(|ui| {
-                if ui.button("Estilo NohBoard").clicked() {
-                    nohboard = true;
-                }
-                ui.label(
-                    RichText::new("Aplica as cores, a borda e os cantos desse visual. Depois é só ajustar nas caixas abaixo.")
-                        .small()
-                        .color(st::TEXT_DIM),
+            st::section(ui, w[0], "Teclas e texto", BODY_H, |ui| {
+                st::color_row(ui, "Tecla solta", None, &mut self.theme.key_up);
+                st::color_row(ui, "Tecla pressionada", None, &mut self.theme.key_down);
+                st::color_row(ui, "Texto solta", Some("Texto da tecla solta"), &mut self.theme.text_up);
+                st::color_row(
+                    ui,
+                    "Texto pressionada",
+                    Some("Texto da tecla pressionada"),
+                    &mut self.theme.text_down,
                 );
             });
-        });
-        if nohboard {
-            self.theme.apply_nohboard_look();
-        }
 
-        st::card(ui, "Pré-visualização", |ui| {
-            st::key_preview(ui, &self.theme, self.preview_bg);
-        });
+            st::section(ui, w[1], "Mouse", BODY_H, |ui| {
+                st::color_row(
+                    ui,
+                    "Botão solto",
+                    Some("Botões, roda e botões laterais"),
+                    &mut self.theme.mouse_up,
+                );
+                st::color_row(ui, "Botão pressionado", None, &mut self.theme.mouse_down);
+                st::color_row(ui, "Corpo do mouse", Some("Silhueta atrás dos botões"), &mut self.theme.mouse_body);
+            });
 
-        st::card(ui, "Teclas e texto", |ui| {
-            egui::Grid::new("colors_keys_grid")
-                .num_columns(2)
-                .spacing([24.0_f32, 14.0_f32])
-                .min_col_width(170.0)
-                .show(ui, |ui| {
-                    st::color_row(ui, "Tecla solta", None, &mut self.theme.key_up);
-                    st::color_row(ui, "Tecla pressionada", None, &mut self.theme.key_down);
-                    st::color_row(ui, "Texto da tecla solta", None, &mut self.theme.text_up);
-                    st::color_row(ui, "Texto da tecla pressionada", None, &mut self.theme.text_down);
-                });
-        });
-
-        st::card(ui, "Mouse", |ui| {
-            egui::Grid::new("colors_mouse_grid")
-                .num_columns(2)
-                .spacing([24.0_f32, 14.0_f32])
-                .min_col_width(170.0)
-                .show(ui, |ui| {
-                    st::color_row(ui, "Botão do mouse solto", Some("Botões, roda e botões laterais"), &mut self.theme.mouse_up);
-                    st::color_row(ui, "Botão do mouse pressionado", None, &mut self.theme.mouse_down);
-                    st::color_row(ui, "Corpo do mouse", Some("Silhueta atrás dos botões"), &mut self.theme.mouse_body);
-                });
-        });
-
-        st::card(ui, "Fundo do overlay", |ui| {
-            ui.label(
-                RichText::new(
-                    "O overlay é uma janela comum de cor sólida, como no NohBoard. No OBS: Captura de Janela (método BitBlt) e o filtro Chroma Key com esta mesma cor. Use cores de tecla opacas, senão elas se misturam com o fundo.",
-                )
-                .small()
-                .color(st::TEXT_DIM),
-            );
-            ui.add_space(6.0);
-            egui::Grid::new("colors_obs_grid")
-                .num_columns(2)
-                .spacing([24.0_f32, 14.0_f32])
-                .min_col_width(170.0)
-                .show(ui, |ui| {
-                    st::color_row(
-                        ui,
-                        "Cor do fundo (Chroma Key)",
-                        Some("Verde puro é o padrão do filtro do OBS"),
-                        &mut self.theme.obs_color,
-                    );
-                });
-        });
-
-        st::card(ui, "Bordas", |ui| {
-            egui::Grid::new("colors_border_grid")
-                .num_columns(2)
-                .spacing([24.0_f32, 14.0_f32])
-                .min_col_width(170.0)
-                .show(ui, |ui| {
-                    st::color_row(
-                        ui,
-                        "Borda da tecla solta",
-                        Some("Aparece se a espessura for maior que 0"),
-                        &mut self.theme.border_up,
-                    );
-                    st::color_row(ui, "Borda da tecla pressionada", None, &mut self.theme.border_down);
-                });
+            st::section(ui, w[2], "Fundo e bordas", BODY_H, |ui| {
+                st::color_row(
+                    ui,
+                    "Fundo (Chroma Key)",
+                    Some("Verde puro é o padrão do filtro do OBS"),
+                    &mut self.theme.obs_color,
+                );
+                st::color_row(
+                    ui,
+                    "Borda solta",
+                    Some("Aparece se a espessura for maior que 0"),
+                    &mut self.theme.border_up,
+                );
+                st::color_row(ui, "Borda pressionada", None, &mut self.theme.border_down);
+                ui.add_space(4.0);
+                st::hint(
+                    ui,
+                    "O overlay é uma janela de cor sólida, como no NohBoard. No OBS: Captura de Janela (método BitBlt) e o filtro Chroma Key com a cor de fundo. Use cores de tecla opacas, senão elas se misturam com o fundo.",
+                );
+            });
         });
     }
 
     fn page_look(&mut self, ui: &mut egui::Ui) {
-        st::page_header(ui, "Aparência", "Formato das teclas e animação.");
+        let w = st::col_widths(ui, &[1.0, 1.0, 1.0]);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = st::CARD_GAP;
 
-        st::card(ui, "Pré-visualização", |ui| {
-            st::key_preview(ui, &self.theme, self.preview_bg);
-        });
+            st::section(ui, w[0], "Formato", BODY_H, |ui| {
+                st::field_label(ui, "Raio dos cantos", None);
+                st::slider_row(ui, &mut self.theme.corner_radius, 0.0..=22.0, 0.5, " px");
+                ui.add_space(4.0);
 
-        st::card(ui, "Formato", |ui| {
-            egui::Grid::new("look_shape_grid")
-                .num_columns(2)
-                .spacing([24.0_f32, 14.0_f32])
-                .min_col_width(170.0)
-                .show(ui, |ui| {
-                    st::setting_label(ui, "Raio dos cantos", None);
-                    ui.add(egui::Slider::new(&mut self.theme.corner_radius, 0.0_f32..=22.0_f32).suffix(" px"));
-                    ui.end_row();
+                st::field_label(ui, "Espessura da borda", Some("0 = sem borda"));
+                st::slider_row(ui, &mut self.theme.border_width, 0.0..=8.0, 0.5, " px");
+                ui.add_space(4.0);
 
-                    st::setting_label(ui, "Espessura da borda", Some("0 = sem borda"));
-                    ui.add(
-                        egui::Slider::new(&mut self.theme.border_width, 0.0_f32..=8.0_f32)
-                            .step_by(0.5)
-                            .suffix(" px"),
-                    );
-                    ui.end_row();
+                let mut diff = self.theme.border_width_down.is_some();
+                if st::toggle_row(ui, "Borda ao pressionar", &mut diff) {
+                    self.theme.border_width_down = if diff { Some(self.theme.border_width) } else { None };
+                }
+                if let Some(d) = self.theme.border_width_down.as_mut() {
+                    st::slider_row(ui, d, 0.0..=12.0, 0.5, " px");
+                }
+                st::hint(ui, "Mais grossa que a de cima dá impressão de profundidade.");
+            });
 
-                    st::setting_label(ui, "Borda ao pressionar", Some("Mais grossa que a de cima dá impressão de profundidade"));
-                    ui.horizontal(|ui| {
-                        let mut down = self.theme.border_width_down.unwrap_or(self.theme.border_width);
-                        if ui
-                            .add(egui::Slider::new(&mut down, 0.0_f32..=12.0_f32).step_by(0.5).suffix(" px"))
-                            .changed()
-                        {
-                            self.theme.border_width_down = Some(down);
-                        }
-                        if ui.small_button("Igual à solta").clicked() {
-                            self.theme.border_width_down = None;
-                        }
-                    });
-                    ui.end_row();
-                });
-        });
+            st::section(ui, w[1], "Animação", BODY_H, |ui| {
+                st::field_label(ui, "Duração do fade", Some("Transição solta/pressionada"));
+                st::slider_row(ui, &mut self.theme.fade_ms, 0.0..=500.0, 1.0, " ms");
+                st::hint(ui, "Com 0 ms a troca é instantânea. Vale também para o tamanho do texto.");
+            });
 
-        st::card(ui, "Animação", |ui| {
-            egui::Grid::new("look_anim_grid")
-                .num_columns(2)
-                .spacing([24.0_f32, 14.0_f32])
-                .min_col_width(170.0)
-                .show(ui, |ui| {
-                    st::setting_label(ui, "Duração do fade", Some("Transição solta/pressionada"));
-                    ui.add(egui::Slider::new(&mut self.theme.fade_ms, 0.0_f32..=500.0_f32).suffix(" ms"));
-                    ui.end_row();
-                });
+            st::section(ui, w[2], "Visuais prontos", BODY_H, |ui| {
+                st::hint(
+                    ui,
+                    "Aplica as cores, a borda e os cantos de um visual pronto. Depois é só ajustar nos outros cartões.",
+                );
+                ui.add_space(4.0);
+                if ui
+                    .add(egui::Button::new("Estilo NohBoard").min_size(egui::vec2(ui.available_width(), 34.0)))
+                    .clicked()
+                {
+                    self.theme.apply_nohboard_look();
+                }
+            });
         });
     }
 
+    fn page_layout(&mut self, ui: &mut egui::Ui) {
+        let canvas_h = (ui.available_height() - BODY_H - 130.0).clamp(160.0, 560.0);
+
+        egui::Frame::none()
+            .fill(st::SIDEBAR)
+            .stroke(egui::Stroke::new(1.0_f32, st::BORDER))
+            .rounding(egui::Rounding::same(16.0))
+            .inner_margin(Margin::same(8.0))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                self.editor.canvas_ui(ui, canvas_h);
+            });
+        ui.add_space(14.0);
+
+        let w = st::col_widths(ui, &[0.9, 1.0, 1.9]);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = st::CARD_GAP;
+            st::section(ui, w[0], "Layout", BODY_H, |ui| {
+                self.editor
+                    .actions_ui(ui, &mut self.theme, &mut self.status, &mut self.layouts);
+            });
+            st::section(ui, w[1], "Ferramentas", BODY_H, |ui| {
+                self.editor.tools_ui(ui);
+            });
+            st::section(ui, w[2], "Tecla selecionada", BODY_H, |ui| {
+                self.editor.properties_ui(ui);
+            });
+        });
+    }
+
+    /// Coluna da esquerda: estado do salvamento e lista dos layouts.
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        st::status_card(ui, &self.status);
+        ui.add_space(14.0);
+        ui.label(RichText::new("Layouts").small().color(st::TEXT_DIM));
+        ui.add_space(2.0);
+        st::surface(ui, 8.0, |ui| {
+            egui::ScrollArea::vertical()
+                .id_source("layout_list")
+                .max_height((ui.ctx().screen_rect().height() - 300.0).max(120.0))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for name in &self.layouts {
+                        if st::list_item(ui, self.theme.layout == *name, name) {
+                            self.theme.layout = name.clone();
+                        }
+                    }
+                });
+        });
+        ui.add_space(10.0);
+        st::hint(ui, "Clique num layout para ativá-lo no overlay e editá-lo na aba Layout.");
+    }
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Maximiza pelo Windows alguns quadros depois da abertura: pedir isso na criação da janela
+        // (ou no 1º quadro) acabava revertido pelo eframe, que voltava ao tamanho inicial.
+        if self.frames < 10 {
+            self.frames += 1;
+            if self.frames == 6 {
+                maximize_window();
+            }
+            ctx.request_repaint();
+        }
+
         let now = Instant::now();
         if now >= self.next_poll {
             self.next_poll = now + Duration::from_millis(400);
@@ -369,74 +409,85 @@ impl eframe::App for App {
         }
         ctx.request_repaint_after(Duration::from_millis(400));
 
-        // ---- Barra de status (embaixo) ----
-        egui::TopBottomPanel::bottom("status")
-            .frame(egui::Frame::none().fill(st::SIDEBAR).inner_margin(Margin::symmetric(18.0, 10.0)))
+        // Se o layout ativo mudou (lista lateral, "Criar cópia"...), o editor grava o anterior e carrega o novo
+        self.editor.begin(&self.theme);
+
+        // ---- Barra superior: marca | abas | ação ----
+        egui::TopBottomPanel::top("topbar")
+            .frame(egui::Frame::none().fill(st::BG).inner_margin(Margin::symmetric(24.0, 16.0)))
             .show(ctx, |ui| {
+                let items = [
+                    (st::Icon::Font, "Fonte"),
+                    (st::Icon::Colors, "Cores"),
+                    (st::Icon::Look, "Aparência"),
+                    (st::Icon::Layout, "Layout"),
+                ];
+                let total = ui.available_width();
+                let tabs_w = st::tab_bar_width(ui, &items);
+                let gap = ((total - 2.0 * TOP_SIDE_W - tabs_w) / 2.0).max(8.0);
+                ui.spacing_mut().item_spacing.x = 0.0;
                 ui.horizontal(|ui| {
-                    let color = if self.status.starts_with("Erro") { st::DANGER } else { st::TEXT_DIM };
-                    ui.label(RichText::new(&self.status).small().color(color));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Restaurar padrão").clicked() {
-                            // Mantém onde a janela está e se está travada
-                            let keep = (self.theme.pos_x, self.theme.pos_y, self.theme.locked);
-                            self.theme = Theme::default();
-                            (self.theme.pos_x, self.theme.pos_y, self.theme.locked) = keep;
-                        }
-                    });
-                });
-            });
-
-        // ---- Navegação lateral ----
-        egui::SidePanel::left("nav")
-            .exact_width(200.0)
-            .resizable(false)
-            .frame(egui::Frame::none().fill(st::SIDEBAR).inner_margin(Margin::symmetric(14.0, 22.0)))
-            .show(ctx, |ui| {
-                ui.label(RichText::new("kbview").size(21.0).strong());
-                ui.label(RichText::new("Propriedades").small().color(st::TEXT_DIM));
-                ui.add_space(22.0);
-
-                ui.spacing_mut().item_spacing.y = 4.0;
-                for (tab, name) in [
-                    (Tab::Font, "Fonte"),
-                    (Tab::Colors, "Cores"),
-                    (Tab::Look, "Aparência"),
-                    (Tab::Layout, "Layout"),
-                ] {
-                    if st::nav_item(ui, self.tab == tab, name) {
-                        self.tab = tab;
+                    st::brand(ui, TOP_SIDE_W);
+                    ui.add_space(gap);
+                    if let Some(i) = st::tab_bar(ui, self.tab.index(), &items) {
+                        self.tab = Tab::from_index(i);
                     }
-                }
-
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.label(
-                        RichText::new("As alterações são salvas\nautomaticamente.")
-                            .small()
-                            .color(st::TEXT_DIM),
-                    );
+                    ui.add_space(gap);
+                    if st::action_pill(ui, TOP_SIDE_W, st::Icon::Reset, "Restaurar padrão") {
+                        // Mantém onde a janela está e se está travada
+                        let keep = (self.theme.pos_x, self.theme.pos_y, self.theme.locked);
+                        self.theme = Theme::default();
+                        (self.theme.pos_x, self.theme.pos_y, self.theme.locked) = keep;
+                    }
                 });
             });
+
+        // ---- Coluna lateral ----
+        egui::SidePanel::left("nav")
+            .exact_width(236.0)
+            .resizable(false)
+            .frame(egui::Frame::none().fill(st::BG).inner_margin(Margin {
+                left: 24.0,
+                right: 10.0,
+                top: 6.0,
+                bottom: 16.0,
+            }))
+            .show(ctx, |ui| self.sidebar(ui));
 
         // ---- Conteúdo ----
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(st::BG).inner_margin(Margin::symmetric(28.0, 22.0)))
-            .show(ctx, |ui| match self.tab {
-                Tab::Layout => {
-                    st::page_header(ui, "Layout", "Escolha, edite e organize as teclas que aparecem no overlay.");
-                    self.editor.ui(ui, &mut self.theme, &mut self.status, &mut self.layouts);
-                }
-                tab => {
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match tab {
-                        Tab::Font => self.page_font(ui),
-                        Tab::Colors => self.page_colors(ui),
-                        Tab::Look => self.page_look(ui),
-                        Tab::Layout => {}
-                    });
+            .frame(egui::Frame::none().fill(st::BG).inner_margin(Margin {
+                left: 10.0,
+                right: 28.0,
+                top: 6.0,
+                bottom: 16.0,
+            }))
+            .show(ctx, |ui| {
+                if self.tab == Tab::Layout {
+                    self.page_layout(ui);
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_source("page_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            // Cresce com a tela (janela maximizada), sem passar de limites razoáveis
+                            let preview_h = (ui.available_height() - BODY_H - 120.0).clamp(300.0, 560.0);
+                            st::layout_preview(ui, self.editor.layout(), &self.theme, preview_h);
+                            ui.add_space(14.0);
+                            match self.tab {
+                                Tab::Font => self.page_font(ui),
+                                Tab::Colors => self.page_colors(ui),
+                                Tab::Look => self.page_look(ui),
+                                Tab::Layout => {}
+                            }
+                        });
                 }
             });
 
-        // Salvamento automático com debounce (200 ms depois da última mudança)
+        // Histórico (desfazer/refazer) e salvamento automático do layout
+        self.editor.end(ctx, &mut self.status);
+
+        // Salvamento automático do tema com debounce (200 ms depois da última mudança)
         if self.theme != self.saved {
             let since = *self.dirty_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= Duration::from_millis(200) {
@@ -457,8 +508,8 @@ impl eframe::App for App {
 pub fn run() -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([900.0_f32, 700.0_f32])
-            .with_min_inner_size([780.0_f32, 560.0_f32])
+            .with_inner_size([1280.0_f32, 820.0_f32])
+            .with_min_inner_size([1100.0_f32, 700.0_f32])
             .with_title(TITLE),
         ..Default::default()
     };
