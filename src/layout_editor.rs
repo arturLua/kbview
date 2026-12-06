@@ -1282,21 +1282,21 @@ impl Editor {
         painter.rect_filled(overlay_rect, Rounding::same(6.0), Color32::from_gray(34));
         painter.rect_stroke(overlay_rect, Rounding::same(6.0), Stroke::new(1.0_f32, Color32::from_gray(90)));
 
-        let accent = Color32::from_rgb(0, 170, 255);
-        let orange = Color32::from_rgb(255, 140, 0);
+        let accent = st::ACCENT;
+        let orange = Color32::WHITE;
         let font = FontId::proportional((14.0 * zoom).clamp(8.0, 22.0));
         let hover = if self.drag.is_none() { resp.hover_pos() } else { None };
         for (i, k) in layout.keys.iter().enumerate() {
             let r = rect_of(k);
             let invalid = k.mouse.is_none() && k.scancode.is_none() && !k.body;
             let fill = if k.body {
-                Color32::from_rgb(66, 70, 84)
+                Color32::from_rgb(75, 75, 75)
             } else if invalid {
                 Color32::from_rgb(120, 40, 40)
             } else if k.mouse.is_some() {
-                Color32::from_rgb(44, 70, 92)
+                Color32::from_rgb(72, 70, 46)
             } else {
-                Color32::from_rgb(52, 56, 68)
+                Color32::from_rgb(55, 55, 55)
             };
             let selected = self.selected == Some(i);
 

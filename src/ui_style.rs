@@ -9,16 +9,20 @@ use eframe::egui::{
 use crate::layout::{self, Layout};
 use crate::theme::Theme;
 
-pub const BG: Color32 = Color32::from_rgb(20, 22, 27);
-pub const SIDEBAR: Color32 = Color32::from_rgb(15, 17, 21);
-pub const SURFACE: Color32 = Color32::from_rgb(28, 31, 38);
-pub const SURFACE_HI: Color32 = Color32::from_rgb(38, 42, 53);
-pub const BORDER: Color32 = Color32::from_rgb(45, 50, 61);
-pub const TEXT: Color32 = Color32::from_rgb(232, 234, 240);
-pub const TEXT_DIM: Color32 = Color32::from_rgb(150, 157, 172);
-pub const ACCENT: Color32 = Color32::from_rgb(0, 170, 255);
-/// Versão mais escura do destaque, usada como fundo de itens selecionados (texto branco por cima).
-pub const ACCENT_BG: Color32 = Color32::from_rgb(0, 122, 190);
+// Paleta tirada da referência (iCUE): fundo da página #1F1F1F, cartões #131313, botões #2B2B2B,
+// item ativo/hover #4B4B4B, texto branco/cinza #7C7D7F e destaque amarelo #ECE81A.
+pub const BG: Color32 = Color32::from_rgb(31, 31, 31);
+pub const SIDEBAR: Color32 = Color32::from_rgb(12, 12, 12); // campos de texto, pré-visualização
+pub const SURFACE: Color32 = Color32::from_rgb(19, 19, 19); // cartões
+pub const SURFACE_HI: Color32 = Color32::from_rgb(43, 43, 43); // botões, hover
+pub const BORDER: Color32 = Color32::from_rgb(43, 43, 43);
+pub const TEXT: Color32 = Color32::from_rgb(246, 250, 254);
+pub const TEXT_DIM: Color32 = Color32::from_rgb(124, 125, 127);
+pub const ACCENT: Color32 = Color32::from_rgb(236, 232, 26);
+/// Fundo de itens selecionados (abas, layout ativo, ON): o próprio amarelo.
+pub const ACCENT_BG: Color32 = Color32::from_rgb(236, 232, 26);
+/// Texto/ícone por cima do amarelo.
+pub const ON_ACCENT: Color32 = Color32::from_rgb(19, 19, 19);
 pub const DANGER: Color32 = Color32::from_rgb(240, 100, 100);
 pub const GOOD: Color32 = Color32::from_rgb(80, 200, 120);
 
@@ -54,12 +58,12 @@ pub fn apply(ctx: &egui::Context) {
     let mut v = egui::Visuals::dark();
     v.panel_fill = BG;
     v.window_fill = SURFACE;
-    v.extreme_bg_color = Color32::from_rgb(15, 17, 21); // fundo de campos de texto
+    v.extreme_bg_color = SIDEBAR; // fundo de campos de texto
     v.faint_bg_color = SURFACE;
     v.window_stroke = Stroke::new(1.0_f32, BORDER);
     v.window_rounding = Rounding::same(12.0);
     v.menu_rounding = Rounding::same(10.0);
-    v.selection.bg_fill = Color32::from_rgb(0, 110, 175);
+    v.selection.bg_fill = Color32::from_rgb(105, 102, 14);
     v.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
 
     v.widgets.noninteractive.bg_fill = SURFACE;
@@ -67,20 +71,20 @@ pub fn apply(ctx: &egui::Context) {
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
     v.widgets.noninteractive.rounding = r;
 
-    v.widgets.inactive.bg_fill = Color32::from_rgb(52, 57, 70); // trilho dos sliders
+    v.widgets.inactive.bg_fill = Color32::from_rgb(60, 60, 60); // trilho dos sliders
     v.widgets.inactive.weak_bg_fill = SURFACE_HI; // fundo de botões
     v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
     v.widgets.inactive.rounding = r;
 
-    v.widgets.hovered.bg_fill = Color32::from_rgb(62, 68, 84);
-    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(46, 51, 64);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(70, 130, 170));
+    v.widgets.hovered.bg_fill = Color32::from_rgb(75, 75, 75);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(55, 55, 55);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(140, 137, 30));
     v.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
     v.widgets.hovered.rounding = r;
 
-    v.widgets.active.bg_fill = Color32::from_rgb(72, 80, 98);
-    v.widgets.active.weak_bg_fill = Color32::from_rgb(54, 60, 76);
+    v.widgets.active.bg_fill = Color32::from_rgb(75, 75, 75);
+    v.widgets.active.weak_bg_fill = Color32::from_rgb(65, 65, 65);
     v.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
     v.widgets.active.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
     v.widgets.active.rounding = r;
@@ -197,7 +201,7 @@ pub fn tab_bar(ui: &mut egui::Ui, selected: usize, items: &[(Icon, &str)]) -> Op
             ui.painter().rect_filled(r, Rounding::same(10.0), SURFACE_HI);
         }
         let color = if is_sel {
-            Color32::WHITE
+            ON_ACCENT
         } else if resp.hovered() {
             TEXT
         } else {
@@ -230,7 +234,7 @@ pub fn brand(ui: &mut egui::Ui, width: f32) {
     p.rect_stroke(rect, Rounding::same(14.0), Stroke::new(1.0_f32, BORDER));
     let logo = Rect::from_min_size(rect.min + vec2(10.0, 10.0), vec2(36.0, 36.0));
     p.rect_filled(logo, Rounding::same(10.0), ACCENT);
-    p.text(logo.center(), Align2::CENTER_CENTER, "kb", FontId::proportional(16.0), Color32::from_rgb(15, 17, 21));
+    p.text(logo.center(), Align2::CENTER_CENTER, "kb", FontId::proportional(16.0), ON_ACCENT);
     p.text(
         pos2(rect.min.x + 58.0, rect.center().y - 8.0),
         Align2::LEFT_CENTER,
@@ -306,12 +310,12 @@ pub fn list_item(ui: &mut egui::Ui, selected: bool, text: &str) -> bool {
     let hovered = resp.hovered();
     if selected {
         ui.painter().rect_filled(rect, Rounding::same(9.0), ACCENT_BG);
-        ui.painter().circle_filled(pos2(rect.min.x + 16.0, rect.center().y), 3.5, Color32::WHITE);
+        ui.painter().circle_filled(pos2(rect.min.x + 16.0, rect.center().y), 3.5, ON_ACCENT);
     } else if hovered {
         ui.painter().rect_filled(rect, Rounding::same(9.0), SURFACE_HI);
     }
     let color = if selected {
-        Color32::WHITE
+        ON_ACCENT
     } else if hovered {
         TEXT
     } else {
@@ -403,14 +407,14 @@ pub fn toggle(ui: &mut egui::Ui, on: &mut bool) -> bool {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let p = ui.painter();
-    p.rect_filled(rect, Rounding::same(8.0), Color32::from_rgb(24, 27, 34));
+    p.rect_filled(rect, Rounding::same(8.0), SIDEBAR);
     let half = rect.width() / 2.0;
     let left = Rect::from_min_size(rect.min, vec2(half, rect.height()));
     let right = Rect::from_min_size(rect.min + vec2(half, 0.0), vec2(half, rect.height()));
     if *on {
         p.rect_filled(right.shrink(2.0), Rounding::same(6.0), ACCENT_BG);
     } else {
-        p.rect_filled(left.shrink(2.0), Rounding::same(6.0), Color32::from_rgb(58, 63, 78));
+        p.rect_filled(left.shrink(2.0), Rounding::same(6.0), Color32::from_rgb(75, 75, 75));
     }
     p.text(
         left.center(),
@@ -424,7 +428,7 @@ pub fn toggle(ui: &mut egui::Ui, on: &mut bool) -> bool {
         Align2::CENTER_CENTER,
         "ON",
         FontId::proportional(12.5),
-        if *on { Color32::WHITE } else { TEXT_DIM },
+        if *on { ON_ACCENT } else { TEXT_DIM },
     );
     changed
 }
