@@ -1591,30 +1591,25 @@ impl Editor {
         }
     }
 
-    /// Salva com debounce de 300 ms; o overlay recarrega o arquivo em até 0,5 s.
+    /// Salva na hora a cada mudança (gravação atômica); o overlay percebe em ~30 ms.
     fn autosave(&mut self, ctx: &egui::Context, status: &mut String) {
         if self.layout.is_none() || self.layout == self.saved {
             self.dirty_since = None;
             return;
         }
-        let since = *self.dirty_since.get_or_insert_with(Instant::now);
-        if since.elapsed() >= Duration::from_millis(300) {
-            let res = self.layout.as_ref().map(|l| l.save(&self.loaded_name));
-            match res {
-                Some(Ok(())) => {
-                    self.saved = self.layout.clone();
-                    self.dirty_since = None;
-                    *status = "Layout salvo. O overlay atualiza em até 0,5 s.".to_string();
-                }
-                Some(Err(e)) => {
-                    *status = format!("Erro ao salvar layout: {e}");
-                    self.dirty_since = Some(Instant::now());
-                    ctx.request_repaint_after(Duration::from_millis(500));
-                }
-                None => {}
+        let res = self.layout.as_ref().map(|l| l.save(&self.loaded_name));
+        match res {
+            Some(Ok(())) => {
+                self.saved = self.layout.clone();
+                self.dirty_since = None;
+                *status = "Layout salvo. O overlay atualiza na hora.".to_string();
             }
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(100));
+            Some(Err(e)) => {
+                // Ex.: o overlay estava lendo o arquivo naquele instante; tenta de novo já já
+                *status = format!("Erro ao salvar layout: {e}");
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            None => {}
         }
     }
 }

@@ -91,6 +91,9 @@ struct App {
     file_mtime: Option<SystemTime>,
     next_poll: Instant,
     frames: u32,
+    font_db: fontdb::Database,
+    preview_key: Option<(String, Option<fontdb::ID>)>, // (arquivo, face escolhida) da última checagem
+    preview_applied: Option<String>,                   // identificação da fonte registrada no egui
 }
 
 impl App {
@@ -111,6 +114,9 @@ impl App {
             saved: theme.clone(),
             theme,
             fonts: set.into_iter().collect(),
+            font_db: db,
+            preview_key: None,
+            preview_applied: None,
             layouts: Layout::list(),
             editor: Editor::new(),
             filter: String::new(),
@@ -148,6 +154,57 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Mesma regra do overlay (pick_face_pos): face da família com o peso mais próximo, preferindo estilo Normal.
+    fn preview_face(&self) -> Option<fontdb::ID> {
+        let fam = self.theme.font_family.as_deref()?;
+        let want = self.theme.font_weight as i32;
+        self.font_db
+            .faces()
+            .into_iter()
+            .filter(|f| f.families.iter().any(|(n, _)| n == fam))
+            .min_by_key(|f| (f.style != fontdb::Style::Normal, (f.weight.0 as i32 - want).abs()))
+            .map(|f| f.id)
+    }
+
+    /// (identificação, bytes, índice da face). O arquivo de fonte tem prioridade, como no overlay.
+    fn load_preview_font(&self, file: &str, face: Option<fontdb::ID>) -> Option<(String, Vec<u8>, u32)> {
+        if !file.is_empty() {
+            // Banco temporário: também valida o arquivo (um .ttf inválido faria o egui dar panic)
+            let mut tmp = fontdb::Database::new();
+            if tmp.load_font_file(file).is_ok() {
+                let id = tmp.faces().into_iter().next().map(|f| f.id);
+                if let Some(id) = id {
+                    if let Some((b, i)) = tmp.with_face_data(id, |d, i| (d.to_vec(), i)) {
+                        return Some((format!("file:{file}"), b, i));
+                    }
+                }
+            }
+        }
+        let id = face?;
+        let (b, i) = self.font_db.with_face_data(id, |d, i| (d.to_vec(), i))?;
+        Some((format!("face:{id:?}"), b, i))
+    }
+
+    /// Registra no egui a fonte do tema. Só mexe nas fontes quando a face escolhida realmente muda
+    /// (arrastar o peso entre valores que caem na mesma face não reconstrói nada).
+    fn sync_preview_font(&mut self, ctx: &egui::Context) {
+        let file = self.theme.font_file.as_deref().map(str::trim).unwrap_or("").to_string();
+        let face = self.preview_face();
+        let key = Some((file.clone(), face));
+        if key == self.preview_key {
+            return;
+        }
+        self.preview_key = key;
+
+        let loaded = self.load_preview_font(&file, face);
+        let ident = loaded.as_ref().map(|l| l.0.clone());
+        if ident == self.preview_applied {
+            return;
+        }
+        self.preview_applied = ident;
+        st::set_preview_font(ctx, loaded.map(|(_, bytes, index)| (bytes, index)));
     }
 
     // ------------------------------------------------------------------ páginas
@@ -190,7 +247,7 @@ impl App {
                 ui.add_space(4.0);
                 st::hint(
                     ui,
-                    "A pré-visualização usa a fonte do painel. O overlay usa a fonte escolhida aqui.",
+                    "A pré-visualização usa a fonte e o peso escolhidos aqui. Se a família tiver só uma versão, o peso não muda o desenho.",
                 );
             });
 
@@ -408,6 +465,7 @@ impl eframe::App for App {
             self.poll_external();
         }
         ctx.request_repaint_after(Duration::from_millis(400));
+        self.sync_preview_font(ctx);
 
         // Se o layout ativo mudou (lista lateral, "Criar cópia"...), o editor grava o anterior e carrega o novo
         self.editor.begin(&self.theme);

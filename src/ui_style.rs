@@ -29,8 +29,13 @@ pub const GOOD: Color32 = Color32::from_rgb(80, 200, 120);
 /// Espaço entre os cartões de uma mesma linha.
 pub const CARD_GAP: f32 = 14.0;
 
-/// Aplica fonte, tipografia, cores e espaçamentos. Chamar uma vez ao criar a janela.
-pub fn apply(ctx: &egui::Context) {
+/// Família usada pelo preview das teclas: a fonte escolhida no tema (com fallback para a do painel,
+/// para setas e outros símbolos que a fonte escolhida não tenha).
+pub fn preview_family() -> egui::FontFamily {
+    egui::FontFamily::Name("preview".into())
+}
+
+fn font_definitions(preview: Option<(Vec<u8>, u32)>) -> egui::FontDefinitions {
     // Segoe UI (fonte do Windows) deixa o painel com cara nativa; se não existir, fica a padrão.
     let mut fonts = egui::FontDefinitions::default();
     if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
@@ -41,7 +46,30 @@ pub fn apply(ctx: &egui::Context) {
             fam.insert(0, "segoeui".to_owned());
         }
     }
-    ctx.set_fonts(fonts);
+    let mut chain: Vec<String> = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    if let Some((bytes, index)) = preview {
+        let mut data = egui::FontData::from_owned(bytes);
+        data.index = index; // face dentro de arquivos .ttc
+        fonts.font_data.insert("preview".to_owned(), data);
+        chain.insert(0, "preview".to_owned());
+    }
+    // A família "preview" SEMPRE existe (o egui dá panic se uma família nomeada não estiver registrada)
+    fonts.families.insert(preview_family(), chain);
+    fonts
+}
+
+/// Troca a fonte do preview (None = a do painel). Reconstrói o atlas de fontes: chamar só quando mudar.
+pub fn set_preview_font(ctx: &egui::Context, preview: Option<(Vec<u8>, u32)>) {
+    ctx.set_fonts(font_definitions(preview));
+}
+
+/// Aplica fonte, tipografia, cores e espaçamentos. Chamar uma vez ao criar a janela.
+pub fn apply(ctx: &egui::Context) {
+    ctx.set_fonts(font_definitions(None));
 
     let mut style = (*ctx.style()).clone();
 
@@ -159,8 +187,12 @@ fn draw_icon(p: &egui::Painter, icon: Icon, c: Pos2, color: Color32) {
     }
 }
 
+fn font_width(ui: &egui::Ui, s: &str, font: FontId) -> f32 {
+    ui.fonts(|f| f.layout_no_wrap(s.to_string(), font, Color32::WHITE).size().x)
+}
+
 fn text_width(ui: &egui::Ui, s: &str, size: f32) -> f32 {
-    ui.fonts(|f| f.layout_no_wrap(s.to_string(), FontId::proportional(size), Color32::WHITE).size().x)
+    font_width(ui, s, FontId::proportional(size))
 }
 
 // ----------------------------------------------------------------------------------------
@@ -733,7 +765,7 @@ pub fn layout_preview(ui: &mut egui::Ui, layout: Option<&Layout>, t: &Theme, hei
             let base_up = t.font_size * up_s;
             let base_dn = t.font_size_down.unwrap_or(t.font_size) * dn_s;
             let mut px = (base_up + (base_dn - base_up) * lv).max(6.0) * zoom;
-            let w = text_width(ui, &k.label, px);
+            let w = font_width(ui, &k.label, FontId::new(px, preview_family()));
             let avail = (r.width() - 6.0 * zoom).max(1.0);
             if w > avail {
                 px = (px * avail / w).max(5.0);
@@ -742,7 +774,7 @@ pub fn layout_preview(ui: &mut egui::Ui, layout: Option<&Layout>, t: &Theme, hei
                 r.center(),
                 Align2::CENTER_CENTER,
                 &k.label,
-                FontId::proportional(px),
+                FontId::new(px, preview_family()),
                 col(lerp4(t.text_up, t.text_down, lv)),
             );
         }

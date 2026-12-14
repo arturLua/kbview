@@ -59,6 +59,9 @@ use theme::Theme;
 /// Quanto tempo a "tecla" de scroll fica acesa a cada tick da roda.
 const WHEEL_FLASH: Duration = Duration::from_millis(120);
 
+/// Intervalo com que o overlay confere se theme.json / layout .json mudaram.
+const RELOAD_POLL: Duration = Duration::from_millis(30);
+
 fn lerp4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
     [
         a[0] + (b[0] - a[0]) * t,
@@ -339,7 +342,7 @@ fn main() {
     let (mut p_rnd_sum, mut p_rnd_max) = (0.0f64, 0.0f64);
     let mut p_cpu0 = cpu_time_100ns();
     let mut p_wall0 = Instant::now();
-    let mut next_theme_check = Instant::now() + Duration::from_millis(500);
+    let mut next_theme_check = Instant::now() + RELOAD_POLL;
 
     vlog!("kbview iniciado. Tema: {}", theme_path.display());
 
@@ -530,7 +533,7 @@ fn main() {
 
                     // Hot-reload do tema e do layout: alguns stat() a cada 500 ms (custo desprezível)
                     if now >= next_theme_check {
-                        next_theme_check = now + Duration::from_millis(500);
+                        next_theme_check = now + RELOAD_POLL;
 
                         let m = mtime(&theme_path);
                         if m != theme_mtime {
@@ -571,12 +574,21 @@ fn main() {
                         // Layout: recarrega se trocou o nome (painel) ou se o arquivo foi editado
                         let cur_path = Layout::path_of(&theme.layout);
                         let lm = mtime(&cur_path);
-                        if cur_path != layout_path || lm != layout_mtime {
+                        if cur_path != layout_path {
                             layout_path = cur_path;
                             layout_mtime = lm;
                             rl = load_layout(&theme.layout);
                             apply_layout(&mut overlay, &rl, &mut level);
                             dirty = true;
+                        } else if lm != layout_mtime {
+                            // Se a leitura falhar (arquivo em uso), mantém o layout atual e
+                            // NÃO atualiza layout_mtime: tenta de novo no próximo tick.
+                            if let Ok(l) = Layout::load(&theme.layout) {
+                                layout_mtime = lm;
+                                rl = l.resolve();
+                                apply_layout(&mut overlay, &rl, &mut level);
+                                dirty = true;
+                            }
                         }
                     }
 
