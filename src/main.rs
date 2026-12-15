@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"] // sem janela de console
 
+use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -52,12 +53,19 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use input::InputEvent;
-use layout::{Layout, ResolvedLayout, BODY, WHEEL_UP};
+use layout::{Layout, ResolvedLayout, TrackShape, BODY, MOUSE_MOVE, WHEEL_UP};
 use overlay::{Overlay, Quad};
 use theme::Theme;
 
 /// Quanto tempo a "tecla" de scroll fica acesa a cada tick da roda.
 const WHEEL_FLASH: Duration = Duration::from_millis(120);
+
+/// Rastreador de movimento do mouse: quantas contagens do sensor levam o ponto do centro até a
+/// borda da tecla (com sensibilidade 1.0), duração do rastro (s) e intervalo mínimo entre quadros
+/// causados só por movimento (16 ms = ~60 quadros/s).
+const TRACK_RANGE: f32 = 1200.0;
+const TRACK_TRAIL: f32 = 0.45;
+const TRACK_FRAME: Duration = Duration::from_millis(16);
 
 /// Intervalo com que o overlay confere se theme.json / layout .json mudaram.
 const RELOAD_POLL: Duration = Duration::from_millis(30);
@@ -134,6 +142,50 @@ fn physically_down(code: usize) -> Option<bool> {
 
 fn mtime(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+/// Liga a captura de movimento do mouse só se o layout tem a tecla de rastreador.
+/// Raio dos cantos do ponto conforme a forma (`half` = metade do lado).
+fn dot_corner(shape: TrackShape, half: f32) -> f32 {
+    match shape {
+        TrackShape::Circle => half,
+        TrackShape::Square => 0.0,
+        TrackShape::Rounded => half * 0.4,
+    }
+}
+
+/// Ponto do rastro (quadrado de meio-lado `half` em x,y, com cantos `corner`). Respeita o limite de
+/// quads do overlay.
+fn trail_dot(quads: &mut Vec<Quad>, limit: usize, x: f32, y: f32, half: f32, corner: f32, color: [f32; 4]) {
+    if quads.len() >= limit {
+        return;
+    }
+    quads.push(Quad {
+        rect: [x - half, y - half, half * 2.0, half * 2.0],
+        color,
+        radius: [corner; 4],
+        border_color: [0.0; 4],
+        border_width: 0.0,
+        poly: [0, 0],
+    });
+}
+
+/// Estado de uma tecla de rastreador: posição do ponto (-1..1 em cada eixo, 0 = centro; fica onde
+/// parou até o mouse movê-lo) e as últimas posições, que formam o rastro.
+#[derive(Default)]
+struct Track {
+    pos: (f32, f32),
+    trail: VecDeque<(Instant, (f32, f32))>,
+}
+
+fn new_tracks(rl: &ResolvedLayout) -> Vec<Track> {
+    (0..rl.keys.len()).map(|_| Track::default()).collect()
+}
+
+fn sync_tracker(rl: &ResolvedLayout) -> bool {
+    let on = rl.keys.iter().any(|k| k.code == MOUSE_MOVE);
+    input::set_tracking(on);
+    on
 }
 
 fn font_changed(a: &Theme, b: &Theme) -> bool {
@@ -323,6 +375,9 @@ fn main() {
     let mut level: Vec<f32> = Vec::new();
     overlay.apply_font(&theme);
     apply_layout(&mut overlay, &rl, &mut level);
+    let mut has_tracker = sync_tracker(&rl);
+    let mut tracks: Vec<Track> = new_tracks(&rl); // um por tecla do layout (só as de rastreador são usadas)
+    let mut next_track = Instant::now();
 
     let mut wheel_until: [Option<Instant>; 2] = [None, None];
     let mut quads: Vec<Quad> = Vec::with_capacity(rl.keys.len() + 1);
@@ -395,6 +450,8 @@ fn main() {
                     pending.get_or_insert(Instant::now());
                     vlog!("Scroll   {}", if delta > 0 { "UP" } else { "DOWN" });
                 }
+                // Só acorda o loop: o movimento acumulado é lido no AboutToWait (ver rastreador)
+                Event::UserEvent(InputEvent::Move) => {}
                 Event::UserEvent(InputEvent::OpenSettings) => open_settings(&mut settings_child, None),
                 Event::UserEvent(InputEvent::OpenEditor) => open_settings(&mut settings_child, Some("layout")),
                 Event::UserEvent(InputEvent::BringFront) => overlay.bring_to_front(),
@@ -579,6 +636,8 @@ fn main() {
                             layout_mtime = lm;
                             rl = load_layout(&theme.layout);
                             apply_layout(&mut overlay, &rl, &mut level);
+                            has_tracker = sync_tracker(&rl);
+                            tracks = new_tracks(&rl);
                             dirty = true;
                         } else if lm != layout_mtime {
                             // Se a leitura falhar (arquivo em uso), mantém o layout atual e
@@ -587,8 +646,44 @@ fn main() {
                                 layout_mtime = lm;
                                 rl = l.resolve();
                                 apply_layout(&mut overlay, &rl, &mut level);
+                                has_tracker = sync_tracker(&rl);
+                                tracks = new_tracks(&rl);
                                 dirty = true;
                             }
+                        }
+                    }
+
+                    // Rastreador de movimento do mouse: soma o movimento acumulado à posição do ponto
+                    // (que fica onde parou) e guarda o rastro. Quadros causados só por movimento saem a
+                    // cada TRACK_FRAME, no mínimo; parado e sem rastro a apagar, o overlay não redesenha.
+                    if has_tracker && now >= next_track {
+                        let (dx, dy) = input::take_motion();
+                        let fading = tracks.iter().any(|t| !t.trail.is_empty());
+                        if dx != 0 || dy != 0 || fading {
+                            for (i, k) in rl.keys.iter().enumerate() {
+                                if k.code != MOUSE_MOVE {
+                                    continue;
+                                }
+                                let Some(tr) = tracks.get_mut(i) else { continue };
+                                if dx != 0 || dy != 0 {
+                                    let gain = k.style.track_gain.unwrap_or(1.0).max(0.05);
+                                    let old = tr.pos;
+                                    tr.pos.0 = (tr.pos.0 + dx as f32 * gain / TRACK_RANGE).clamp(-1.0, 1.0);
+                                    tr.pos.1 = (tr.pos.1 + dy as f32 * gain / TRACK_RANGE).clamp(-1.0, 1.0);
+                                    if tr.pos != old {
+                                        tr.trail.push_back((now, tr.pos));
+                                    }
+                                }
+                                while tr
+                                    .trail
+                                    .front()
+                                    .map_or(false, |(t, _)| now.duration_since(*t).as_secs_f32() > TRACK_TRAIL)
+                                {
+                                    tr.trail.pop_front();
+                                }
+                            }
+                            next_track = now + TRACK_FRAME;
+                            dirty = true;
                         }
                     }
 
@@ -617,6 +712,66 @@ fn main() {
                         });
 
                         for (i, k) in rl.keys.iter().enumerate() {
+                            if k.code == MOUSE_MOVE {
+                                // Rastreador: a tecla é um quadrado (cores do mouse) e o ponto anda dentro dele,
+                                // ficando onde parou. Atrás do ponto, um rastro que some.
+                                text_colors.push([0.0; 4]); // mantém os índices alinhados com os labels
+                                text_levels.push(0.0);
+                                let bw = if k.style.no_border { 0.0 } else { theme.border_width };
+                                quads.push(Quad {
+                                    rect: k.rect,
+                                    color: theme.mouse_up,
+                                    radius: k.radius.unwrap_or([theme.corner_radius; 4]),
+                                    border_color: theme.border_up,
+                                    border_width: bw,
+                                    poly: [0, 0],
+                                });
+                                let (cx, cy) = (k.rect[0] + k.rect[2] / 2.0, k.rect[1] + k.rect[3] / 2.0);
+                                let shape = k.style.track_shape;
+                                let max_half = k.rect[2].min(k.rect[3]) / 2.0;
+                                let dot_r = k
+                                    .style
+                                    .track_dot
+                                    .map(|d| (d / 2.0).max(1.0))
+                                    .unwrap_or((max_half * 0.12).max(3.0))
+                                    .min(max_half);
+                                let (tx, ty) = (
+                                    (k.rect[2] / 2.0 - dot_r - bw).max(0.0),
+                                    (k.rect[3] / 2.0 - dot_r - bw).max(0.0),
+                                );
+                                let limit = 256usize.saturating_sub(rl.keys.len() - i);
+                                let mc = theme.mouse_down;
+                                let (pos, trail) = match tracks.get(i) {
+                                    Some(t) => (t.pos, Some(&t.trail)),
+                                    None => ((0.0, 0.0), None),
+                                };
+                                let mut prev: Option<(f32, f32, f32)> = None; // x, y, brilho
+                                for (t, p) in trail.into_iter().flatten() {
+                                    let age = now.duration_since(*t).as_secs_f32();
+                                    let f = (1.0 - age / TRACK_TRAIL).clamp(0.0, 1.0);
+                                    let (x, y) = (cx + p.0 * tx, cy + p.1 * ty);
+                                    // Liga um ponto ao anterior com pontos intermediários (sem buracos em movimento rápido)
+                                    let (px, py, pf) = prev.unwrap_or((x, y, f));
+                                    let steps = (((x - px).hypot(y - py) / (dot_r * 0.9)).ceil() as usize).clamp(1, 6);
+                                    for st in 1..=steps {
+                                        let u = st as f32 / steps as f32;
+                                        let sf = pf + (f - pf) * u;
+                                        let hh = (dot_r * (0.35 + 0.65 * sf)).max(0.75);
+                                        trail_dot(
+                                            &mut quads,
+                                            limit,
+                                            px + (x - px) * u,
+                                            py + (y - py) * u,
+                                            hh,
+                                            dot_corner(shape, hh),
+                                            [mc[0], mc[1], mc[2], mc[3] * sf * sf],
+                                        );
+                                    }
+                                    prev = Some((x, y, f));
+                                }
+                                trail_dot(&mut quads, limit, cx + pos.0 * tx, cy + pos.1 * ty, dot_r, dot_corner(shape, dot_r), mc);
+                                continue;
+                            }
                             if k.code == BODY {
                                 text_colors.push([0.0; 4]); // mantém os índices alinhados com os labels
                                 text_levels.push(0.0);
@@ -707,6 +862,9 @@ fn main() {
                     }
                     if down.iter().any(|d| *d) {
                         wake = wake.min(next_resync); // só confere enquanto há algo pressionado
+                    }
+                    if has_tracker && tracks.iter().any(|t| !t.trail.is_empty()) {
+                        wake = wake.min(next_track); // rastro ainda sumindo
                     }
                     if verbose {
                         wake = wake.min(next_perf);

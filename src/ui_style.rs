@@ -614,6 +614,22 @@ fn lerp4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
     ]
 }
 
+/// Ponto do rastreador na forma escolhida (`half` = metade do lado).
+pub fn dot_shape(p: &egui::Painter, c: Pos2, half: f32, shape: layout::TrackShape, color: Color32) {
+    let sq = Rect::from_center_size(c, vec2(half * 2.0, half * 2.0));
+    match shape {
+        layout::TrackShape::Circle => {
+            p.circle_filled(c, half, color);
+        }
+        layout::TrackShape::Square => {
+            p.rect_filled(sq, Rounding::ZERO, color);
+        }
+        layout::TrackShape::Rounded => {
+            p.rect_filled(sq, Rounding::same(half * 0.4), color);
+        }
+    }
+}
+
 fn shrink_round(r: Rounding, d: f32) -> Rounding {
     Rounding {
         nw: (r.nw - d).max(0.0),
@@ -698,6 +714,71 @@ pub fn layout_preview(ui: &mut egui::Ui, layout: Option<&Layout>, t: &Theme, hei
                 .map(|q| pos2(q[0], q[1]))
                 .collect()
         });
+
+        if k.mouse.as_deref() == Some("move") {
+            // Rastreador do mouse: quadrado com um ponto que fica onde o ponteiro parou, com rastro
+            let c = r.center();
+            let rad = r.width().min(r.height()) / 2.0;
+            let shape = k.style.track_shape;
+            let dot_r = k
+                .style
+                .track_dot
+                .map(|d| (d / 2.0 * zoom).max(1.0))
+                .unwrap_or((rad * 0.12).max(3.0))
+                .min(rad);
+            let bw = if k.style.no_border { 0.0 } else { t.border_width * zoom };
+            let rounding = Rounding::same((k.round.map(|q| q[0] * pitch).unwrap_or(t.corner_radius) * zoom).min(rad));
+            let b = bw.min(rad);
+            if b > 0.0 {
+                p.rect_stroke(r.shrink(b / 2.0), shrink_round(rounding, b / 2.0), Stroke::new(b, col(t.border_up)));
+                p.rect_filled(r.shrink(b), shrink_round(rounding, b), col(t.mouse_up));
+            } else {
+                p.rect_filled(r, rounding, col(t.mouse_up));
+            }
+            let (tx, ty) = ((r.width() / 2.0 - dot_r - b).max(0.0), (r.height() / 2.0 - dot_r - b).max(0.0));
+
+            // Posição (-1..1) e rastro guardados entre quadros, para o ponto ficar onde o mouse saiu
+            let sid = egui::Id::new(("kbtrk", i));
+            let (mut pos, mut trail): ([f32; 2], Vec<[f32; 2]>) =
+                ctx.data_mut(|d| d.get_temp(sid)).unwrap_or(([0.0, 0.0], Vec::new()));
+            match pointer.filter(|pt| r.contains(*pt)) {
+                Some(pt) => {
+                    let np = [
+                        ((pt.x - c.x) / tx.max(1.0)).clamp(-1.0, 1.0),
+                        ((pt.y - c.y) / ty.max(1.0)).clamp(-1.0, 1.0),
+                    ];
+                    if (np[0] - pos[0]).abs() * tx + (np[1] - pos[1]).abs() * ty > 1.0 {
+                        trail.push(np);
+                        if trail.len() > 10 {
+                            trail.remove(0);
+                        }
+                        pos = np;
+                    }
+                }
+                None => {
+                    if !trail.is_empty() {
+                        trail.remove(0); // o rastro some sozinho
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            ctx.data_mut(|d| d.insert_temp(sid, (pos, trail.clone())));
+
+            let mc = t.mouse_down;
+            let n = trail.len().max(1) as f32;
+            for (j, q) in trail.iter().enumerate() {
+                let u = (j + 1) as f32 / n;
+                dot_shape(
+                    &p,
+                    pos2(c.x + q[0] * tx, c.y + q[1] * ty),
+                    (dot_r * (0.35 + 0.65 * u)).max(0.75),
+                    shape,
+                    col([mc[0], mc[1], mc[2], mc[3] * u * u]),
+                );
+            }
+            dot_shape(&p, pos2(c.x + pos[0] * tx, c.y + pos[1] * ty), dot_r, shape, col(mc));
+            continue;
+        }
 
         let hit = !is_body
             && pointer.map_or(false, |pt| match &poly {

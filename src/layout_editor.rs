@@ -14,7 +14,7 @@ use crate::theme::Theme;
 use crate::ui_style as st;
 
 /// (título no menu, nome no JSON, rótulo curto na tecla)
-const MOUSE_CATALOG: [(&str, &str, &str); 7] = [
+const MOUSE_CATALOG: [(&str, &str, &str); 8] = [
     ("Botão esquerdo", "left", "L"),
     ("Botão direito", "right", "R"),
     ("Botão do meio", "middle", "M"),
@@ -22,6 +22,7 @@ const MOUSE_CATALOG: [(&str, &str, &str); 7] = [
     ("Botão lateral X2", "x2", "X2"),
     ("Roda para cima", "wheel_up", "^"),
     ("Roda para baixo", "wheel_down", "v"),
+    ("Movimento do mouse (rastro)", "move", ""),
 ];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -269,8 +270,8 @@ fn key_from_pick(p: Pick, x: f32) -> KeyDef {
             style: layout::KeyStyle::default(),
             x,
             y: 0.0,
-            w: 1.0,
-            h: 1.0,
+            w: if name == "move" { 3.0 } else { 1.0 },
+            h: if name == "move" { 3.0 } else { 1.0 },
         },
     }
 }
@@ -965,7 +966,9 @@ impl Editor {
             }
             // Retângulo: bolinha de raio primeiro, depois quadradinho do canto
             let mut best: Option<(f32, usize)> = None;
-            for c in 0..4 {
+            // O rastreador é um círculo: sem bolinhas de raio
+            let n_radius = if k.mouse.as_deref() == Some("move") { 0 } else { 4 };
+            for c in 0..n_radius {
                 let d = radius_handle_pos(r, c, radius_px(k, c)).distance(p);
                 if d <= 9.0 && best.map_or(true, |(bd, _)| d < bd) {
                     best = Some((d, c));
@@ -1300,7 +1303,30 @@ impl Editor {
             };
             let selected = self.selected == Some(i);
 
-            if k.poly.is_some() {
+            let is_tracker = k.mouse.as_deref() == Some("move");
+            if is_tracker {
+                // Rastreador do mouse: quadrado com um ponto e um rastro de exemplo
+                let c = r.center();
+                let rad = r.width().min(r.height()) / 2.0;
+                let shape = k.style.track_shape;
+                let dot_r = k
+                    .style
+                    .track_dot
+                    .map(|d| (d / 2.0 * zoom).max(1.0))
+                    .unwrap_or((rad * 0.12).max(3.0))
+                    .min(rad);
+                painter.rect_filled(r, Rounding::same(8.0), fill);
+                let head = c + vec2(rad * 0.35, -rad * 0.12);
+                for s in (1..=5).rev() {
+                    let f = 1.0 - s as f32 / 6.0;
+                    let pos = head - vec2(rad * 0.14, -rad * 0.05) * s as f32;
+                    st::dot_shape(&painter, pos, (dot_r * (0.35 + 0.65 * f)).max(0.75), shape, Color32::from_gray(235).gamma_multiply(f * f));
+                }
+                st::dot_shape(&painter, head, dot_r, shape, Color32::from_gray(235));
+                if selected {
+                    painter.rect_stroke(r, Rounding::same(8.0), Stroke::new(2.0_f32, accent));
+                }
+            } else if k.poly.is_some() {
                 // Formato livre: preenche o contorno (triangulado) e desenha o rótulo
                 let pts = screen_poly(k, r, pitch * zoom);
                 let flat: Vec<[f32; 2]> = pts.iter().map(|p| [p.x, p.y]).collect();
@@ -1378,7 +1404,7 @@ impl Editor {
                     for pt in corners(r) {
                         painter.rect_filled(Rect::from_center_size(pt, vec2(RESIZE_HANDLE, RESIZE_HANDLE)), 2.0, accent);
                     }
-                    for c in 0..4 {
+                    for c in 0..(if is_tracker { 0 } else { 4 }) {
                         let hp = radius_handle_pos(r, c, radius_px(k, c));
                         painter.circle_filled(hp, 5.0, Color32::from_gray(25));
                         painter.circle_stroke(hp, 5.0, Stroke::new(1.5_f32, accent));
@@ -1409,6 +1435,7 @@ impl Editor {
         let filter = &mut self.key_filter;
         let show_adv = &mut self.show_adv;
         let def_r = self.theme_radius / layout.pitch.max(8.0);
+        let (pitch_px, gap_px) = (layout.pitch.max(8.0), layout.gap.max(0.0));
         let mut reset_vertex = false;
 
         {
@@ -1514,6 +1541,18 @@ impl Editor {
                         }
                     });
                         ui.separator();
+                        if k.mouse.as_deref() == Some("move") {
+                            opt_f32(ui, "Sensibilidade do movimento (x)", &mut k.style.track_gain, 1.0, 0.1..=5.0, 0.05);
+                            let side = (k.w * pitch_px - gap_px).min(k.h * pitch_px - gap_px);
+                            let auto_d = ((side / 2.0 * 0.12).max(3.0) * 2.0).round();
+                            opt_f32(ui, "Tamanho do ponto (px)", &mut k.style.track_dot, auto_d, 1.0..=200.0, 0.5);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Forma do ponto:");
+                                ui.selectable_value(&mut k.style.track_shape, layout::TrackShape::Circle, "Círculo");
+                                ui.selectable_value(&mut k.style.track_shape, layout::TrackShape::Square, "Quadrado");
+                                ui.selectable_value(&mut k.style.track_shape, layout::TrackShape::Rounded, "Arredondado");
+                            });
+                        }
                         opt_f32(ui, "Tamanho do texto (x)", &mut k.style.font_scale, 1.0, 0.1..=3.0, 0.05);
                         let down_default = k.style.font_scale.unwrap_or(1.0);
                         opt_f32(

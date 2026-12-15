@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::null;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Instant;
 
 use winit::event_loop::EventLoopProxy;
@@ -36,12 +37,38 @@ pub enum InputEvent {
     /// code = scancode (| 0x100 se estendida) ou 0x200+n para botões do mouse
     Key { code: u16, down: bool, t: Instant },
     Wheel { delta: i16 },
+    /// Há movimento acumulado do mouse para ler com `take_motion()` (só acordo: os deltas ficam nos atômicos)
+    Move,
     /// Enviados pelo menu da bandeja (ver tray.rs)
     OpenSettings,
     OpenEditor, // abre o painel direto na aba Layout
     ToggleLock, // trava/destrava a posição (impede arrastar a janela)
     BringFront, // traz a janela para a frente das outras
     Quit,
+}
+
+// ---- Rastreador de movimento do mouse ----
+// O mouse gera 500-1000+ eventos/s. Em vez de mandar um InputEvent por movimento, a thread de
+// captura soma os deltas nestes atômicos e só acorda o loop principal se ele ainda não foi avisado.
+static TRACKING: AtomicBool = AtomicBool::new(false);
+static MOVE_PENDING: AtomicBool = AtomicBool::new(false);
+static MOVE_DX: AtomicI32 = AtomicI32::new(0);
+static MOVE_DY: AtomicI32 = AtomicI32::new(0);
+
+/// Liga/desliga a captura do movimento (só ligada quando o layout tem a tecla de rastreador).
+pub fn set_tracking(on: bool) {
+    TRACKING.store(on, Ordering::SeqCst);
+    if !on {
+        MOVE_PENDING.store(false, Ordering::SeqCst);
+        MOVE_DX.store(0, Ordering::SeqCst);
+        MOVE_DY.store(0, Ordering::SeqCst);
+    }
+}
+
+/// Devolve (e zera) o movimento acumulado desde a última chamada, em contagens do sensor.
+pub fn take_motion() -> (i32, i32) {
+    MOVE_PENDING.store(false, Ordering::SeqCst);
+    (MOVE_DX.swap(0, Ordering::SeqCst), MOVE_DY.swap(0, Ordering::SeqCst))
 }
 
 thread_local! {
@@ -105,6 +132,17 @@ unsafe fn on_raw_input(lp: LPARAM) {
         }
         RIM_TYPEMOUSE => {
             let m = raw.data.mouse;
+            // Movimento relativo (o absoluto, de tablets/área remota, é ignorado)
+            if TRACKING.load(Ordering::Relaxed)
+                && (m.usFlags as u32 & 1) == 0
+                && (m.lLastX != 0 || m.lLastY != 0)
+            {
+                MOVE_DX.fetch_add(m.lLastX, Ordering::SeqCst);
+                MOVE_DY.fetch_add(m.lLastY, Ordering::SeqCst);
+                if !MOVE_PENDING.swap(true, Ordering::SeqCst) {
+                    send(InputEvent::Move);
+                }
+            }
             let bf = m.Anonymous.Anonymous.usButtonFlags;
             let bd = m.Anonymous.Anonymous.usButtonData;
             if bf == 0 {

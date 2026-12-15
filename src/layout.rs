@@ -12,12 +12,14 @@ pub const EXT: u16 = 0x100;
 pub const MOUSE_BASE: u16 = 0x200;
 pub const WHEEL_UP: u16 = MOUSE_BASE + 5;
 pub const WHEEL_DOWN: u16 = MOUSE_BASE + 6;
+/// "Tecla" de rastreador: círculo com um ponto que mostra para onde o mouse está se movendo.
+pub const MOUSE_MOVE: u16 = MOUSE_BASE + 7;
 /// Máximo de pontos (já com cantos arredondados) somados de todos os polígonos do layout.
 pub const MAX_POLY_POINTS: usize = 2048;
 pub const BODY: u16 = 0xFFFF; // "código" do corpo decorativo (nunca acende)
 
 /// A ordem tem que casar com os índices de botões em input.rs (left, right, middle, x1, x2).
-pub const MOUSE_NAMES: [&str; 7] = ["left", "right", "middle", "x1", "x2", "wheel_up", "wheel_down"];
+pub const MOUSE_NAMES: [&str; 8] = ["left", "right", "middle", "x1", "x2", "wheel_up", "wheel_down", "move"];
 
 fn one() -> f32 {
     1.0
@@ -67,6 +69,22 @@ fn ser_scancode<S: Serializer>(v: &Option<u16>, s: S) -> Result<S::Ok, S::Error>
     }
 }
 
+/// Forma do ponto do rastreador de mouse.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum TrackShape {
+    #[default]
+    Circle,
+    Square,
+    Rounded,
+}
+
+impl TrackShape {
+    pub fn is_default(&self) -> bool {
+        *self == TrackShape::Circle
+    }
+}
+
 /// Ajustes próprios de uma tecla. Só o tamanho do texto: as cores, a borda e os cantos vêm do
 /// tema (aba Cores). Layouts antigos que gravaram cores por tecla continuam carregando; esses
 /// campos são ignorados.
@@ -84,6 +102,15 @@ pub struct KeyStyle {
     /// true = esta tecla perde a borda ao ser pressionada (a borda some junto com o fade).
     #[serde(default, skip_serializing_if = "is_false")]
     pub no_border_down: bool,
+    /// Só para a tecla de rastreador do mouse ("move"): multiplica a sensibilidade (1.0 = padrão).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_gain: Option<f32>,
+    /// Rastreador: tamanho (lado/diâmetro, em px do overlay) do ponto. None = automático.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_dot: Option<f32>,
+    /// Rastreador: forma do ponto (e do rastro).
+    #[serde(default, skip_serializing_if = "TrackShape::is_default")]
+    pub track_shape: TrackShape,
 }
 
 impl KeyStyle {
